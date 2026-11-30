@@ -36,10 +36,13 @@ Der Name folgt dem nordischen Thema: Huginn (*Gedanke*) fliegt aus und
 bringt zurück, was er gefunden hat; Muninn (*Gedächtnis*, unser
 Modell-Residenz-Daemon) hält, was schon da ist.
 
-Noch nicht gebaut (Roadmap 7): Adapter-Training mit eigenem
-C++-Backward-Kern (LoRA-SFT, DAgger, GKD, Pruning + Healing) und der
-Input-Compression-Encoder (Entwurf:
-[`hugin-input-compression.de.md`](hugin-input-compression.de.md)).
+Bereits gebaut: LoRA-SFT auf Hugins eigenem C++-Backward-Kern
+(`train_lora_sft`, eine CPU-Referenz für llama / qwen2 / kolibri1, mit
+KL-Anker zur Basis und Kontext-Destillation; das Ergebnis ist eine
+`lowrank`-Rune) und Expert-Pruning nach REAP (`expert_saliency`,
+`rune_stage_expert_prune`). Noch nicht gebaut (Roadmap 7): On-Policy-Training
+(DAgger), GKD, Healing nach dem Pruning und der Input-Compression-Encoder
+(Entwurf: [`hugin-input-compression.de.md`](hugin-input-compression.de.md)).
 
 ---
 
