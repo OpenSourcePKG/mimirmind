@@ -308,6 +308,13 @@ private:
     /// (i.e. the slot was eager-prefilled). Caller MUST hold `_mtx`.
     void retireSlot(std::size_t slot, bool keepWarm);
 
+    /// 5.28.8 — unpin the cross-slot store entry this slot restored from, if
+    /// any. EVERY path that ends a request on a slot (retire, failure, cancel,
+    /// stop, shutdown) and every re-admit must call it: a pin left behind keeps
+    /// the entry's refcount above zero forever, so neither the entry cap nor the
+    /// byte budget can ever evict it. Worker-thread only.
+    void releaseXslotPin(Slot& s);
+
     /// 5.28.1.2.a — find a RESIDENT (warm, unoccupied) slot whose residentTokens
     /// are a STRICT prefix of `prompt` (pure continuation, >=1 new token). Prefers
     /// the longest match, then most-recently-used. Returns the slot index or

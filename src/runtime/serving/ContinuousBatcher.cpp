@@ -251,6 +251,13 @@ void ContinuousBatcher::applyThinkBudget(Slot& s, std::int32_t& tok) const {
     }
 }
 
+void ContinuousBatcher::releaseXslotPin(Slot& s) {
+    if (s.xslotPayload != 0) {
+        _engine.releasePrefixImage(s.xslotPayload);
+        s.xslotPayload = 0;
+    }
+}
+
 void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
     // 5.28.1.3 — a request has ended on this slot. Warm retention keeps the slot's
     // KV rows + SSM sub-slab + token history + interior-checkpoint ring alive
@@ -267,10 +274,7 @@ void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
     // 5.28.1.2.b — unpin the cross-slot store entry this slot restored from (if
     // any) so LRU can reclaim it once no live slot references it. The store entry
     // itself survives the slot recycle — that is the whole point of cross-slot.
-    if (s.xslotPayload != 0) {
-        _engine.releasePrefixImage(s.xslotPayload);
-        s.xslotPayload = 0;
-    }
+    releaseXslotPin(s);
     if (keepWarm && _warmSlot && !s.residentTokens.empty()) {
         s.resident     = true;
         s.residentTick = ++_warmTick;
@@ -608,6 +612,7 @@ void ContinuousBatcher::prefillSlotAdmitted(std::size_t slot) {
                 s.req->done  = true;
                 s.req->cv.notify_all();
             }
+            releaseXslotPin(s);
             s.occupied = false;
             s.req.reset();
             s.prompt.clear();
@@ -730,6 +735,7 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
                 s.req->done  = true;
                 s.req->cv.notify_all();
             }
+            releaseXslotPin(s);
             s.occupied = false;
             s.req.reset();
             s.prompt.clear();
@@ -878,6 +884,7 @@ bool ContinuousBatcher::runMixedStep() {
         for (std::size_t i = 0; i < nActive; ++i) {
             if (_slots[i].occupied) {
                 failReq(_slots[i].req, std::string("mixed step failed: ") + ex.what());
+                releaseXslotPin(_slots[i]);
                 _slots[i].occupied = false;
                 _slots[i].req.reset();
                 _slots[i].prompt.clear();
@@ -902,6 +909,7 @@ bool ContinuousBatcher::runMixedStep() {
             }
             if (cancelled) {
                 failReq(s.req, "");
+                releaseXslotPin(s);
                 s.occupied = false; s.req.reset(); s.prompt.clear();
                 freedSlot = true;
                 continue;
@@ -941,6 +949,7 @@ bool ContinuousBatcher::runMixedStep() {
                     s.req->done = true;
                     s.req->cv.notify_all();
                 }
+                releaseXslotPin(s);
                 s.occupied = false; s.req.reset(); s.prompt.clear();
                 freedSlot = true;
                 continue;
@@ -985,6 +994,7 @@ void ContinuousBatcher::workerLoop() {
                     if (s.occupied) {
                         s.req->cancelled = true;
                         finish(s.req, "batcher stopped");
+                        releaseXslotPin(s);
                         s.occupied = false;
                         s.req.reset();
                     }
@@ -1144,6 +1154,7 @@ void ContinuousBatcher::workerLoop() {
             for (std::size_t i = 0; i < nActive; ++i) {
                 if (_slots[i].occupied) {
                     finish(_slots[i].req, std::string("stepServing failed: ") + ex.what());
+                    releaseXslotPin(_slots[i]);
                     _slots[i].occupied = false;
                     _slots[i].req.reset();
                 }
@@ -1244,7 +1255,7 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                     _engine.pruneSlotSsmCkpts(ws, lcp);
                     s.occupied     = true;
                     s.resident     = false;
-                    s.xslotPayload = 0;   // 5.28.1.2.b — same-slot reuse, no store pin
+                    releaseXslotPin(s);   // 5.28.1.2.b — same-slot reuse, no store pin
                     s.req          = std::move(it->req);
                     s.prompt       = std::move(it->prompt);
                     s.promptLen    = s.prompt.size();
@@ -1352,7 +1363,7 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                 _waiting.pop_front();
                 Slot& s     = _slots[i];
                 s.occupied  = true;
-                s.xslotPayload = 0;   // 5.28.1.2.b — cold full prefill, no store pin
+                releaseXslotPin(s);   // 5.28.1.2.b — cold full prefill, no store pin
                 s.req       = std::move(p.req);
                 s.prompt    = std::move(p.prompt);
                 s.promptLen = s.prompt.size();

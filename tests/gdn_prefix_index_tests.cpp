@@ -136,6 +136,53 @@ TEST(gdn_prefix_index_duplicate_prefix_keeps_old_payload) {
     EXPECT_EQ(h.payload, GdnPrefixIndex::PayloadId{1});
 }
 
+TEST(gdn_prefix_index_byte_budget_evicts_lru) {
+    // 3 images of 100 bytes under a 250-byte budget: the third insert pushes
+    // the total to 300 -> the LRU entry (payload 1) goes, even though the
+    // entry cap (0 = unbounded) is never hit.
+    GdnPrefixIndex idx(B, /*maxEntries=*/0, /*maxBytes=*/250);
+    std::vector<GdnPrefixIndex::PayloadId> ev;
+    const auto a = seq(1000, B), b = seq(2000, B), c = seq(3000, B);
+    idx.insert(a.data(), B, 1, 100, ev);
+    idx.insert(b.data(), B, 2, 100, ev);
+    EXPECT_TRUE(ev.empty());
+    EXPECT_EQ(idx.bytes(), std::size_t{200});
+    idx.insert(c.data(), B, 3, 100, ev);
+    EXPECT_EQ(ev.size(), std::size_t{1});
+    EXPECT_EQ(ev[0], GdnPrefixIndex::PayloadId{1});
+    EXPECT_EQ(idx.size(), std::size_t{2});
+    EXPECT_EQ(idx.bytes(), std::size_t{200});
+}
+
+TEST(gdn_prefix_index_byte_budget_rejects_oversized_image) {
+    // An image bigger than the whole budget is bounced straight back; the
+    // existing entries stay.
+    GdnPrefixIndex idx(B, 0, /*maxBytes=*/250);
+    std::vector<GdnPrefixIndex::PayloadId> ev;
+    const auto a = seq(4000, B), big = seq(5000, 2 * B);
+    idx.insert(a.data(), B, 1, 100, ev);
+    idx.insert(big.data(), 2 * B, 2, 400, ev);
+    EXPECT_EQ(ev.size(), std::size_t{1});
+    EXPECT_EQ(ev[0], GdnPrefixIndex::PayloadId{2});
+    EXPECT_EQ(idx.size(), std::size_t{1});
+    EXPECT_EQ(idx.bytes(), std::size_t{100});
+    auto pa = seq(4000, B + 1);
+    EXPECT_TRUE(idx.lookup(pa.data(), pa.size()).found);
+}
+
+TEST(gdn_prefix_index_byte_budget_respects_pins) {
+    // A pinned entry is never evicted, even when it holds the budget over.
+    GdnPrefixIndex idx(B, 0, /*maxBytes=*/150);
+    std::vector<GdnPrefixIndex::PayloadId> ev;
+    const auto a = seq(6000, B), b = seq(7000, B);
+    idx.insert(a.data(), B, 1, 100, ev);
+    idx.acquire(1);
+    idx.insert(b.data(), B, 2, 100, ev);   // 200 > 150, 1 pinned -> 2 goes
+    EXPECT_EQ(ev.size(), std::size_t{1});
+    EXPECT_EQ(ev[0], GdnPrefixIndex::PayloadId{2});
+    EXPECT_EQ(idx.bytes(), std::size_t{100});
+}
+
 } // namespace
 
 int main() {
