@@ -4,6 +4,7 @@
 #include "runtime/BlockBuffers.hpp"
 
 #include "compute/ComputeOps.hpp"
+#include "core/gpu/AllocCategory.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,6 +22,8 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
                                bool                    withQGate,
                                bool                    withSsm,
                                bool                    perSeqConvInput) {
+    // 5.34.35 — per-forward activation scratch, booked as scratch.
+    core::gpu::ScopedAllocCategory _sc{core::gpu::AllocCategory::Scratch};
     BlockBuffers b{};
     b.maxT    = maxT;
     b.maxSeq  = maxSeq;

@@ -4,6 +4,7 @@
 #include "runtime/KvCache.hpp"
 
 #include "compute/ComputeOps.hpp"
+#include "core/gpu/AllocCategory.hpp"
 #include "core/log/Log.hpp"
 
 #include <algorithm>
@@ -95,6 +96,10 @@ const char* dtypeName(KvDtype d) noexcept {
 } // namespace
 
 void KvCache::allocateLayers(compute::ComputeOps& ops) {
+    // 5.34.35 — every owning KvCache (single-session cache, serving slab
+    // slots, MTP nextn cache) books its K/V buffers as kv_cache in
+    // GET /v1/system/memory instead of "unknown".
+    core::gpu::ScopedAllocCategory _kc{core::gpu::AllocCategory::KvCache};
     const std::size_t nLayers = _kvDim.size();
     _layerBytes.assign(nLayers, 0);
     _kOwners.clear();

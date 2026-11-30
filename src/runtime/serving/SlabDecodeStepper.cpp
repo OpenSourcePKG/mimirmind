@@ -6,6 +6,7 @@
 #include "compute/ComputeMatmul.hpp"
 #include "compute/ComputeOps.hpp"
 #include "compute/Embedding.hpp"
+#include "core/gpu/AllocCategory.hpp"
 #include "core/gguf/GgufTypes.hpp"
 #include "runtime/BlockBuffers.hpp"
 #include "runtime/KvCache.hpp"
@@ -68,6 +69,9 @@ SlabDecodeStepper::SlabDecodeStepper(compute::ComputeOps&    ops,
     // rows) and one prefill chunk (`_maxPrefillT` rows) so the shared final-
     // norm / lm-head buffers cover the prefill first-token sample too.
     const std::size_t maxRows = std::max(_capacity, _maxPrefillT);
+    // 5.34.35 — serving-session buffers (hidden rows, logits), as the paged
+    // serving path books them.
+    core::gpu::ScopedAllocCategory _sc{core::gpu::AllocCategory::Session};
     _xBuf    = _ops.allocate(_capacity   * _dims.dModel  * sizeof(float));
     _normBuf = _ops.allocate(maxRows     * _dims.dModel  * sizeof(float));
     _logits  = _ops.allocate(maxRows     * _dims.vocabLm * sizeof(float));
