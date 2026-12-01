@@ -90,6 +90,18 @@ public:
 
     void resetSlot(std::size_t i) noexcept override;
 
+    /**
+     * 5.34.35 — free slot `i`'s KV buffers and allocate fresh ones. On
+     * lazily-backed (managed) memory this hands the slot's physical pages back
+     * to the system; the new buffers cost nothing until a kernel writes them.
+     * The caller must make sure no queued kernel still uses the old buffers
+     * (flush first) and that the slot holds no live sequence.
+     */
+    void releaseSlot(std::size_t i);
+
+    /// Device bytes one token row takes in one slot (all owned K+V layers).
+    [[nodiscard]] std::size_t bytesPerToken() const noexcept;
+
     // --- Batched-decode convenience -------------------------------------
     /**
      * Fill `out` with the `KvCache*` of the active prefix `[0, nSeq)` so
@@ -105,9 +117,12 @@ public:
     [[nodiscard]] KvDtype     dtype() const noexcept { return _dtype; }
 
 private:
-    std::size_t _contextCap;
-    std::size_t _numLayers;
-    KvDtype     _dtype;
+    compute::ComputeOps*     _ops;
+    std::size_t              _contextCap;
+    std::size_t              _numLayers;
+    KvDtype                  _dtype;
+    std::vector<std::size_t> _kvDimPerLayer;   // kept for releaseSlot()
+    std::vector<std::size_t> _kvSourceLayer;
     std::vector<std::unique_ptr<KvCache>> _slots;
 };
 

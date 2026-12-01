@@ -660,6 +660,15 @@ public:
     void        pruneSlotSsmCkpts(std::size_t slot, std::size_t keepMaxPos);
     void        clearSlotSsmCkpts(std::size_t slot);
 
+    /// 5.34.35 — KV-token budget support for the ContinuousBatcher. Device
+    /// bytes one token row of serving KV takes in one slot; 0 when the active
+    /// serving substrate does not support the budget (only the L0 slab path
+    /// does today).
+    [[nodiscard]] std::size_t servingKvBytesPerToken() const noexcept;
+    /// Free and re-create the serving KV buffers of the FREE slot `slot`, which
+    /// returns its backed pages on lazily-backed memory. False if unsupported.
+    bool        releaseServingSlotKv(std::size_t slot);
+
     /// 5.28.1.2.b — CROSS-SLOT GDN prefix sharing (copy-based, cap default OFF via
     /// MIMIRMIND_GDN_XSLOT). Global keyed store so a prefix produced by one slot
     /// can be restored into another (the ring above is same-slot only). Delegates

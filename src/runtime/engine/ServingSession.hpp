@@ -154,6 +154,11 @@ public:
     void        pruneSlotSsmCkpts(std::size_t slot, std::size_t keepMaxPos);
     void        clearSlotSsmCkpts(std::size_t slot);
 
+    /// 5.34.35 — see InferenceEngine::servingKvBytesPerToken /
+    /// releaseServingSlotKv. Only the L0 slab path supports them today.
+    [[nodiscard]] std::size_t servingKvBytesPerToken() const noexcept;
+    bool        releaseServingSlotKv(std::size_t slot);
+
     /// 5.28.1.2.b — CROSS-SLOT GDN prefix sharing (copy-based, cap default OFF via
     /// MIMIRMIND_GDN_XSLOT). A global keyed store of {recurrent-only SSM+conv image
     /// + prefix KV rows [0,pos)} lets ANY slot restore a prefix produced by a

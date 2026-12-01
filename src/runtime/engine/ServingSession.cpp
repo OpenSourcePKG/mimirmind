@@ -2589,6 +2589,25 @@ void ServingSession::clearSlotSsmCkpts(std::size_t slot) {
     _state->ckptRing.clear(slot);
 }
 
+// --- 5.34.35 KV-token budget support (L0 slab path) ------------------------
+
+std::size_t ServingSession::servingKvBytesPerToken() const noexcept {
+    return (_l0 != nullptr && _l0->slab != nullptr) ? _l0->slab->bytesPerToken()
+                                                    : 0;
+}
+
+bool ServingSession::releaseServingSlotKv(std::size_t slot) {
+    if (_l0 == nullptr || _l0->slab == nullptr ||
+        slot >= _l0->slab->capacity()) {
+        return false;
+    }
+    // Idle slots still take part in the batched decode as 1-token dummies, so
+    // a queued step may reference the old buffers: drain the stream first.
+    _e.ops()->flush();
+    _l0->slab->releaseSlot(slot);
+    return true;
+}
+
 // --- 5.28.1.2.b cross-slot GDN prefix sharing (copy-based) ----------------
 //
 // snapshot / restore mirror captureSlotSsmCkpt / restoreSlotSsmCkptAtPos but

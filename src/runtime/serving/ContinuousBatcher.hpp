@@ -5,6 +5,7 @@
 
 #include "compute/Sampling.hpp"
 #include "runtime/TokenLogprobs.hpp"
+#include "runtime/serving/KvTokenBudget.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -315,6 +316,18 @@ private:
     /// byte budget can ever evict it. Worker-thread only.
     void releaseXslotPin(Slot& s);
 
+    /// 5.34.35 — KV-token budget. initKvBudget() runs once in the ctor, right
+    /// after ensureServingState(), with the device free bytes measured before
+    /// it: the budget is only enabled when the serving KV is lazily backed
+    /// (free memory did not drop by the reservation) and slots x maxContext
+    /// would not fit. kvNeed() = rows a request may write (prompt + maxNew).
+    /// endSlotKv() must run on EVERY path that ends a request on a slot, next
+    /// to releaseXslotPin(), so the budget learns the rows it really wrote.
+    void initKvBudget(std::size_t freeBeforeBytes);
+    [[nodiscard]] std::size_t kvNeed(std::size_t promptLen,
+                                     std::size_t maxNew) const noexcept;
+    void endSlotKv(Slot& s);
+
     /// 5.28.1.2.a — find a RESIDENT (warm, unoccupied) slot whose residentTokens
     /// are a STRICT prefix of `prompt` (pure continuation, >=1 new token). Prefers
     /// the longest match, then most-recently-used. Returns the slot index or
@@ -404,6 +417,11 @@ private:
     // RAG win the same-slot warm path cannot deliver). Cap default OFF; opt in via
     // MIMIRMIND_GDN_XSLOT=1. Set in the ctor (the store lives in ServingSession).
     bool             _xslot{false};
+    // 5.34.35 — KV-token budget (disabled unless initKvBudget enables it).
+    // Mutated only on the worker thread under _mtx; budgetTokens() and
+    // enabled() are fixed after the ctor, so submit() may read them.
+    KvTokenBudget    _kvBudget;
+    bool             _kvWaitLogged{false};
     // 5.21-III MULTI-SLOT — batch newly-admitted slots' prefill into ONE ragged
     // forward (unlike admit-per-iter, this batches the prefill compute itself).
     // MIMIRMIND_PREFILL_MIXED_BATCH=1; default OFF. Needs chunked prefill.

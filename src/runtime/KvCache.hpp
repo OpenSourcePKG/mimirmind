@@ -201,6 +201,10 @@ public:
 
     [[nodiscard]] KvDtype     dtype()        const noexcept { return _dtype; }
 
+    /// 5.34.35 — device bytes one token row takes across all owned K and V
+    /// layers (aliased layers excluded). 0 for an external view.
+    [[nodiscard]] std::size_t bytesPerToken() const noexcept;
+
     /// Bytes per element. Only defined for F32 and FP16; **throws
     /// `std::logic_error` on Q8_0** because per-element addressing
     /// isn't meaningful there. Callers that need dtype-agnostic byte

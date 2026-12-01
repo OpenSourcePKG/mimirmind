@@ -95,6 +95,17 @@ const char* dtypeName(KvDtype d) noexcept {
 
 } // namespace
 
+std::size_t KvCache::bytesPerToken() const noexcept {
+    if (_maxSeq == 0) {
+        return 0;
+    }
+    std::size_t sum = 0;
+    for (const std::size_t b : _layerBytes) {
+        sum += 2 * b;   // _layerBytes holds the K bytes; V is the same size
+    }
+    return sum / _maxSeq;
+}
+
 void KvCache::allocateLayers(compute::ComputeOps& ops) {
     // 5.34.35 — every owning KvCache (single-session cache, serving slab
     // slots, MTP nextn cache) books its K/V buffers as kv_cache in

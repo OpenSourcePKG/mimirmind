@@ -40,7 +40,8 @@ KvCacheSlabPool::KvCacheSlabPool(compute::ComputeOps&     ops,
                                  std::vector<std::size_t> kvDimPerLayer,
                                  std::vector<std::size_t> kvSourceLayer,
                                  KvDtype                  dtype)
-    : _contextCap(contextCap),
+    : _ops(&ops),
+      _contextCap(contextCap),
       _numLayers(kvDimPerLayer.size()),
       _dtype(dtype)
 {
@@ -63,6 +64,25 @@ KvCacheSlabPool::KvCacheSlabPool(compute::ComputeOps&     ops,
         _slots.push_back(std::make_unique<KvCache>(
             ops, contextCap, kvDimPerLayer, kvSourceLayer, dtype));
     }
+    _kvDimPerLayer = std::move(kvDimPerLayer);
+    _kvSourceLayer = std::move(kvSourceLayer);
+}
+
+void KvCacheSlabPool::releaseSlot(std::size_t i) {
+    if (i >= _slots.size()) {
+        throw std::out_of_range(
+            "KvCacheSlabPool::releaseSlot: index " + std::to_string(i) +
+            " >= capacity " + std::to_string(_slots.size()));
+    }
+    // Allocate first (virtual, cheap), then drop the old cache: if the new
+    // allocation throws, the slot keeps its working buffers.
+    auto fresh = std::make_unique<KvCache>(
+        *_ops, _contextCap, _kvDimPerLayer, _kvSourceLayer, _dtype);
+    _slots[i] = std::move(fresh);
+}
+
+std::size_t KvCacheSlabPool::bytesPerToken() const noexcept {
+    return _slots.empty() ? 0 : _slots.front()->bytesPerToken();
 }
 
 KvCache& KvCacheSlabPool::slot(std::size_t i) {

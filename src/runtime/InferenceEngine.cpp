@@ -3490,6 +3490,16 @@ void InferenceEngine::clearSlotSsmCkpts(std::size_t slot) {
     }
 }
 
+std::size_t InferenceEngine::servingKvBytesPerToken() const noexcept {
+    return _servingSession == nullptr ? 0
+                                      : _servingSession->servingKvBytesPerToken();
+}
+
+bool InferenceEngine::releaseServingSlotKv(std::size_t slot) {
+    return _servingSession != nullptr &&
+           _servingSession->releaseServingSlotKv(slot);
+}
+
 // --- 5.28.1.2.b cross-slot GDN prefix sharing (delegating wrappers) --------
 std::uint64_t InferenceEngine::snapshotSlotToPrefixImage(
         std::size_t slot, std::size_t pos, const std::int32_t* tokens) {

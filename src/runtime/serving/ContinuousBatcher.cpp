@@ -54,6 +54,7 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
     // Build the persistent per-slot serving state up front (qwen35moe paged
     // pool or, on L0/Xe-LPG, the Gemma 4 MoE slab substrate; throws for a
     // backend that supports neither, before any request is accepted).
+    const std::size_t freeBeforeKv = _engine.memoryTelemetry().deviceFreeBytes;
     _engine.ensureServingState(maxBatch, maxContext);
     _prefillChunk = _engine.servingPrefillChunk();
     if (const char* ap = std::getenv("MIMIRMIND_PREFILL_ADMIT_PER_ITER")) {
@@ -159,6 +160,7 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
     }
 
     _slots.resize(maxBatch);
+    initKvBudget(freeBeforeKv);
     _running = true;
     _worker  = std::thread(&ContinuousBatcher::workerLoop, this);
     MM_LOG_INFO("serving",
@@ -258,6 +260,85 @@ void ContinuousBatcher::releaseXslotPin(Slot& s) {
     }
 }
 
+void ContinuousBatcher::initKvBudget(std::size_t freeBeforeBytes) {
+    const std::size_t bpt = _engine.servingKvBytesPerToken();
+    if (bpt == 0) {
+        return;   // substrate without budget support (paged pool / no slab)
+    }
+    if (_warmSlot || _xslot) {
+        // The warm / cross-slot admission passes do not book the budget yet.
+        MM_LOG_WARN("serving", "KV budget: off (warm-slot / cross-slot reuse active)");
+        return;
+    }
+    constexpr std::size_t kMiB = std::size_t{1} << 20;
+    const std::size_t reservedTokens = _maxBatch * _maxContext;
+    std::size_t budgetBytes = 0;
+    if (const char* eb = std::getenv("MIMIRMIND_SERVING_KV_BUDGET_MIB")) {
+        const long v = std::atol(eb);
+        if (v <= 0) {
+            MM_LOG_INFO("serving", "KV budget: off (MIMIRMIND_SERVING_KV_BUDGET_MIB={})", eb);
+            return;
+        }
+        budgetBytes = static_cast<std::size_t>(v) * kMiB;
+    } else {
+        const std::size_t freeAfter = _engine.memoryTelemetry().deviceFreeBytes;
+        if (freeBeforeBytes == 0 || freeAfter == 0) {
+            return;   // backend reports no memory signal
+        }
+        const std::size_t dropped =
+            freeBeforeBytes > freeAfter ? freeBeforeBytes - freeAfter : 0;
+        if (dropped >= reservedTokens * bpt / 2) {
+            // The reservation was backed up front: what was allocated fits.
+            MM_LOG_INFO("serving",
+                        "KV budget: off (serving KV is backed at allocation, "
+                        "free dropped {} MiB)", dropped / kMiB);
+            return;
+        }
+        std::size_t headroomMib = 8192;
+        if (const char* eh = std::getenv("MIMIRMIND_SERVING_KV_HEADROOM_MIB")) {
+            const long v = std::atol(eh);
+            if (v >= 0) headroomMib = static_cast<std::size_t>(v);
+        }
+        const std::size_t headroom = headroomMib * kMiB;
+        budgetBytes = freeAfter > headroom ? freeAfter - headroom : 0;
+    }
+    const std::size_t budgetTokens = budgetBytes / bpt;
+    if (budgetTokens >= reservedTokens) {
+        MM_LOG_INFO("serving",
+                    "KV budget: off ({} slots x {} ctx = {} MiB fits the {} MiB budget)",
+                    _maxBatch, _maxContext, reservedTokens * bpt / kMiB,
+                    budgetBytes / kMiB);
+        return;
+    }
+    if (budgetTokens < _maxContext) {
+        MM_LOG_WARN("serving",
+                    "KV budget: {} tokens is below maxContext {} — requests that "
+                    "need more rows than the budget are rejected", budgetTokens,
+                    _maxContext);
+    }
+    _kvBudget = KvTokenBudget(_maxBatch, budgetTokens);
+    MM_LOG_INFO("serving",
+                "KV budget: ON — {} MiB = {} tokens ({} B/token) for {} slots x {} "
+                "ctx (= {} tokens reserved); admission queues when full",
+                budgetBytes / kMiB, budgetTokens, bpt, _maxBatch, _maxContext,
+                reservedTokens);
+}
+
+std::size_t ContinuousBatcher::kvNeed(std::size_t promptLen,
+                                      std::size_t maxNew) const noexcept {
+    return std::min(_maxContext, promptLen + maxNew);
+}
+
+void ContinuousBatcher::endSlotKv(Slot& s) {
+    if (!_kvBudget.enabled()) {
+        return;
+    }
+    const auto idx = static_cast<std::size_t>(&s - _slots.data());
+    // Rows the request wrote: the whole prompt (prefill, even a failed one may
+    // have written part of it) and every decoded position up to pos.
+    _kvBudget.onEnd(idx, std::max(s.pos + 1, s.promptLen));
+}
+
 void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
     // 5.28.1.3 — a request has ended on this slot. Warm retention keeps the slot's
     // KV rows + SSM sub-slab + token history + interior-checkpoint ring alive
@@ -275,6 +356,7 @@ void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
     // any) so LRU can reclaim it once no live slot references it. The store entry
     // itself survives the slot recycle — that is the whole point of cross-slot.
     releaseXslotPin(s);
+    endSlotKv(s);
     if (keepWarm && _warmSlot && !s.residentTokens.empty()) {
         s.resident     = true;
         s.residentTick = ++_warmTick;
@@ -382,6 +464,15 @@ std::shared_ptr<ServingRequest> ContinuousBatcher::submit(
     }
     if (prompt.size() >= _maxContext) {
         req->error = "prompt exceeds serving maxContext";
+        req->done  = true;
+        return req;
+    }
+    if (_kvBudget.enabled() &&
+        kvNeed(prompt.size(), maxNew) > _kvBudget.budgetTokens()) {
+        req->error = "request needs " +
+                     std::to_string(kvNeed(prompt.size(), maxNew)) +
+                     " KV tokens (prompt + max_tokens), the serving KV budget is " +
+                     std::to_string(_kvBudget.budgetTokens());
         req->done  = true;
         return req;
     }
@@ -613,6 +704,7 @@ void ContinuousBatcher::prefillSlotAdmitted(std::size_t slot) {
                 s.req->cv.notify_all();
             }
             releaseXslotPin(s);
+            endSlotKv(s);
             s.occupied = false;
             s.req.reset();
             s.prompt.clear();
@@ -736,6 +828,7 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
                 s.req->cv.notify_all();
             }
             releaseXslotPin(s);
+            endSlotKv(s);
             s.occupied = false;
             s.req.reset();
             s.prompt.clear();
@@ -885,6 +978,7 @@ bool ContinuousBatcher::runMixedStep() {
             if (_slots[i].occupied) {
                 failReq(_slots[i].req, std::string("mixed step failed: ") + ex.what());
                 releaseXslotPin(_slots[i]);
+                endSlotKv(_slots[i]);
                 _slots[i].occupied = false;
                 _slots[i].req.reset();
                 _slots[i].prompt.clear();
@@ -910,6 +1004,7 @@ bool ContinuousBatcher::runMixedStep() {
             if (cancelled) {
                 failReq(s.req, "");
                 releaseXslotPin(s);
+                endSlotKv(s);
                 s.occupied = false; s.req.reset(); s.prompt.clear();
                 freedSlot = true;
                 continue;
@@ -950,6 +1045,7 @@ bool ContinuousBatcher::runMixedStep() {
                     s.req->cv.notify_all();
                 }
                 releaseXslotPin(s);
+                endSlotKv(s);
                 s.occupied = false; s.req.reset(); s.prompt.clear();
                 freedSlot = true;
                 continue;
@@ -995,6 +1091,7 @@ void ContinuousBatcher::workerLoop() {
                         s.req->cancelled = true;
                         finish(s.req, "batcher stopped");
                         releaseXslotPin(s);
+                        endSlotKv(s);
                         s.occupied = false;
                         s.req.reset();
                     }
@@ -1155,6 +1252,7 @@ void ContinuousBatcher::workerLoop() {
                 if (_slots[i].occupied) {
                     finish(_slots[i].req, std::string("stepServing failed: ") + ex.what());
                     releaseXslotPin(_slots[i]);
+                    endSlotKv(_slots[i]);
                     _slots[i].occupied = false;
                     _slots[i].req.reset();
                 }
@@ -1355,7 +1453,47 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                 // resident (warm) slot is only evicted under real slot pressure
                 // (LRU). Identical to the old lowest-free pick when the warm-slot
                 // capability is off (no slot is ever resident then).
-                const std::size_t i = pickColdSlot();
+                std::size_t i = std::numeric_limits<std::size_t>::max();
+                std::size_t need = 0;
+                if (_kvBudget.enabled()) {
+                    // 5.34.35 — place the head request where it costs the least
+                    // new KV memory; reclaim idle slots' pages if needed; else
+                    // wait (FIFO) until a running request ends.
+                    const Pending& head = _waiting.front();
+                    need = kvNeed(head.prompt.size(), head.maxNew);
+                    std::vector<std::uint8_t> isFree(_slots.size(), 0);
+                    for (std::size_t k = 0; k < _slots.size(); ++k) {
+                        isFree[k] = _slots[k].occupied ? 0 : 1;
+                    }
+                    const auto plan = _kvBudget.plan(need, isFree);
+                    bool reclaimed = plan.slot != KvTokenBudget::kNoSlot;
+                    for (const std::size_t r : plan.reclaim) {
+                        const std::size_t hw = _kvBudget.highWater(r);
+                        if (!_engine.releaseServingSlotKv(r)) {
+                            reclaimed = false;
+                            break;
+                        }
+                        _kvBudget.onReclaim(r);
+                        MM_LOG_INFO("serving",
+                                    "KV budget: released idle slot {} ({} tokens)",
+                                    r, hw);
+                    }
+                    if (!reclaimed) {
+                        if (!_kvWaitLogged) {
+                            MM_LOG_INFO("serving",
+                                        "KV budget: request waits — needs {} tokens, "
+                                        "{} of {} committed, {} queued",
+                                        need, _kvBudget.committed(),
+                                        _kvBudget.budgetTokens(), _waiting.size());
+                            _kvWaitLogged = true;
+                        }
+                        break;
+                    }
+                    _kvWaitLogged = false;
+                    i = plan.slot;
+                } else {
+                    i = pickColdSlot();
+                }
                 if (i == std::numeric_limits<std::size_t>::max()) {
                     break;   // no free slot this iteration
                 }
@@ -1374,6 +1512,9 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                 s.produced  = 0;
                 s.stopIds   = std::move(p.stopIds);
                 s.prefillPos = 0;   // 5.21-III mixed step: start prefilling in-band
+                if (_kvBudget.enabled()) {
+                    _kvBudget.onAdmit(i, need);   // 5.34.35
+                }
                 // 5.28.1.3 — cold admit: this may land on a resident (warm) slot;
                 // evict it. Prefill from 0 so the first chunk's startPos==0
                 // re-zeros the recurrence via seqStart, drop the stale token

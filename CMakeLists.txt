@@ -2092,6 +2092,19 @@ target_include_directories(gdn_prefix_index_tests PRIVATE
     tests
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# ---- kv_token_budget_tests — roadmap 5.34.35 serving KV-token budget ---------
+#
+# Pure-CPU gate for the admission policy (KvTokenBudget, header-only): budget
+# fill + wait, high-water bookkeeping, covering-slot choice, idle-slot reclaim.
+# Run via:   cmake --build build --target kv_token_budget_tests && \
+#            build/kv_token_budget_tests
+add_executable(kv_token_budget_tests
+    tests/kv_token_budget_tests.cpp
+)
+target_include_directories(kv_token_budget_tests PRIVATE
+    tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
 # ---- chat_request_parser_test — OpenAI /v1/chat/completions request parsing -
 #
 # Pure-CPU (8.19 Increment 1): parseChatRequest robustness helpers + tool_choice
