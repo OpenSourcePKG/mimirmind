@@ -34,6 +34,11 @@
       "apply": true,
       "effect": "Route the DECODE MoE expert GEMM through the CUTLASS NVFP4 block-scaled tensor-core grouped kernel (runGroupedNvfp4TcF32Banks, same kernel prefill already uses; mirrors vLLM run_fp4_blockwise_scaled_group_mm_sm120) instead of the hand register-staged m2reg/m4reg path. The TC path also fuses the gather into act-quant and skips the separate scatter. Measured 2026-10-02 on GB10 (A/B, aggregate decode tok/s): conc1 15.1->21.6, conc4 45.5->64.7, conc8 65.3->92.3 = +42% across the real 4-8-user operating point. Reverses the 2026-08-04 GD-c -3.5% verdict (today's fused act-quant 5.18.21 + m4reg baseline flipped it). Coherence goldset (30 prompts, greedy, off vs on): OFF 30/30 == ON 30/30 correct, 0 degradations, 25/30 bit-identical, 5 benign free-form wording drifts. Requires the NVFP4_TC sidecar banks (built when prefill-TC is on). Server decides; explicit env still wins."
     },
+    "MIMIRMIND_PREFILL_CHUNK": {
+      "value": 2048,
+      "apply": true,
+      "effect": "5.21.16: prefill chunk = 2048 tokens (default 512). The per-chunk fixed costs (GDN chunk pipeline launch tail, K2 under-fill at 0.67 waves, MoE expert-weight reads, full-attention prefix re-gather) amortise over 4x more rows. Measured 2026-12-02 on GB10 (5.21.15 audit, prod env, TC chunked GDN): TTFT 4.9k 2.86->1.72 s, 9.7k 7.41->4.38 s, conc16x2.4k wall 20.2->12.9 s (-36..-41%); 4096 is no better than 2048. Does NOT change maxContextTokens (32768) - only the rows per prefill forward and the prefill scratch size. Concurrent-decode token latency under a prefill burst measured before enabling (see 5.21.16). Explicit env still wins."
+    },
     "MIMIRMIND_SHEXP_TC_MINM": {
       "value": 1,
       "apply": true,
