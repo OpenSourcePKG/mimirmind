@@ -232,6 +232,20 @@ private:
         // means the slot is fully prefilled and now decoding. Only used when
         // `_mixedStep` (else prefill is eager and this stays 0).
         std::size_t                     prefillPos{0};
+        // 5.21.21 decode-interleaved eager prefill: the slot was admitted for
+        // eager (dedicated-forward) prefill and has not finished it yet. While
+        // pending, `pos` is the number of prompt tokens already ingested; the
+        // worker runs at most a token budget of chunks per iteration while other
+        // slots decode, and the decode step feeds the slot its next prompt token
+        // (prompt[pos] at pos) so it never needs a freeze mask.
+        bool                            pendingPrefill{false};
+        // A discarded sample was drawn for this slot (prompt-feeding decode row
+        // or an unfinished in-band chunk). Sampling draws advance the grammar
+        // constraint + penalty window, so the slot's sampling state is re-applied
+        // from `sampling`/`constraint` before its first real token.
+        bool                            samplingDirty{false};
+        compute::SamplingParams         sampling{};
+        std::shared_ptr<model::ToolCallConstraint> constraint;
 
         // 5.28.1.2.a — GDN warm-slot session affinity (opt-in, SSM backends).
         // On clean completion the slot is kept RESIDENT (occupied stays false so
@@ -364,6 +378,24 @@ private:
     /// requests, leaving the rest of the batch's slots retired cleanly.
     void prefillSlotRunBatched(std::span<const std::size_t> run);
 
+    /// 5.21.21 — advance a PENDING eager-prefill slot by at most `budget` prompt
+    /// tokens (chunks <= _prefillChunk, aligned to _prefillChunk boundaries so
+    /// SSM checkpoints / the cross-slot snapshot land where the one-shot path puts
+    /// them). Commits the slot when its prompt is complete. Runs the GPU work
+    /// without `_mtx`. Returns the number of tokens ingested.
+    std::size_t advanceSlotPrefill(std::size_t slot, std::size_t budget);
+
+    /// 5.21.21 — run this iteration's eager prefill work for all pending slots.
+    /// With decoders running, the work is capped at `_interleaveTokens` so the
+    /// decode step that follows is never delayed by more than one budget;
+    /// without decoders the whole backlog is prefilled (pre-5.21.21 behaviour).
+    void runPendingPrefills();
+
+    /// 5.21.21 — re-apply the slot's request sampling params + tool constraint
+    /// (fresh RNG, penalty window = prompt tail, grammar reset) so discarded
+    /// draws never leak into its first real token. Caller must NOT hold `_mtx`.
+    void resetSlotSampling(std::size_t slot);
+
     /// Commit a freshly-prefilled slot into decode state at pos == promptLen
     /// with its first generated token `firstTok` pushed (stop-condition checks
     /// included). Caller must NOT hold `_mtx`. Shared by the single-slot and
@@ -426,6 +458,20 @@ private:
     // forward (unlike admit-per-iter, this batches the prefill compute itself).
     // MIMIRMIND_PREFILL_MIXED_BATCH=1; default OFF. Needs chunked prefill.
     bool             _mixedBatchPrefill{false};
+    // 5.21.21 — decode-interleaved eager prefill. Before, an eagerly-admitted
+    // slot (the pressure gate's no-backlog case, warm/cross-slot hits) prefilled
+    // its WHOLE prompt before the next decode step: a 16k prompt froze every live
+    // stream for 14-32 s. Now, while other slots decode, each iteration ingests
+    // at most `_interleaveTokens` prompt tokens (vLLM chunked-prefill token
+    // budget) and then runs the decode step. DEFAULT OFF (opt-in
+    // MIMIRMIND_PREFILL_INTERLEAVE=1); budget MIMIRMIND_PREFILL_INTERLEAVE_TOKENS
+    // (default = _prefillChunk). GB10 A/B 2026-12-02: decode gaps 13-68 s ->
+    // ~1-2 s p50, but the separate decode forward per budget costs the prefill
+    // +48-52% TTFT (qwen3.6 16k, kolibri1 16k) and up to 3x burst wall on
+    // kolibri1 (no cross-slot batching at a 512 budget). Default-on needs the
+    // decode rows folded into the prefill forward instead (roadmap 5.21.21).
+    bool             _prefillInterleave{false};
+    std::size_t      _interleaveTokens{0};
     // Per-mixed-forward token budget (InferenceEngine::servingPrefillMaxRows()).
     std::size_t      _prefillMaxRows{0};
     // 5.21-III TRUE MIXED STEP — fold each slot's prefill chunk OR decode token

@@ -102,6 +102,19 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
         _mixedBatchPrefill = false;
         _mixedStep         = false;
     }
+    // 5.21.21 — decode-interleaved eager prefill (see header). Needs chunked
+    // prefill; the budget defaults to one chunk.
+    if (const char* il = std::getenv("MIMIRMIND_PREFILL_INTERLEAVE")) {
+        _prefillInterleave = (il[0] == '1' && il[1] == '\0');
+    }
+    if (_prefillChunk == 0) {
+        _prefillInterleave = false;
+    }
+    _interleaveTokens = _prefillChunk;
+    if (const char* it = std::getenv("MIMIRMIND_PREFILL_INTERLEAVE_TOKENS")) {
+        const long v = std::strtol(it, nullptr, 10);
+        if (v > 0) _interleaveTokens = static_cast<std::size_t>(v);
+    }
     // 5.28.1.4 — GDN warm-slot session affinity: DEFAULT ON for SSM/GatedDeltaNet
     // backends. Both default-on gates passed on GB10/qwen3.6 (2026-09-13):
     // hit-rate (51-92% TTFT drop on shared prefixes, ~100% hit, no contamination)
@@ -167,12 +180,14 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
                 "ContinuousBatcher: started (maxBatch={} maxContext={} "
                 "maxInflight={} maxInflightPerTenant={} eosId={} prefillChunk={} "
                 "mixedBatchPrefill={} mixedStep={} mixedStepPressureGate={} "
-                "prefillMaxRows={} gdnWarmSlot={} thinkBudget={})",
+                "prefillMaxRows={} gdnWarmSlot={} thinkBudget={} "
+                "prefillInterleave={})",
                 maxBatch, maxContext, _maxInflight,
                 _maxInflightPerTenant, eosId, _prefillChunk,
                 _mixedBatchPrefill ? 1 : 0, _mixedStep ? 1 : 0,
                 (_mixedStep && _mixedStepPressureGate) ? 1 : 0, _prefillMaxRows,
-                _warmSlot ? 1 : 0, _thinkBudget);
+                _warmSlot ? 1 : 0, _thinkBudget,
+                _prefillInterleave ? _interleaveTokens : 0);
 }
 
 ContinuousBatcher::~ContinuousBatcher() {
@@ -743,6 +758,7 @@ void ContinuousBatcher::commitPrefilledSlot(
     // re-prefills it — the two prefill strategies are chosen per-slot at
     // admission (pressure gate) and must not both fire for one slot.
     s.prefillPos = s.promptLen;
+    s.pendingPrefill = false;   // 5.21.21
     s.lastTok  = firstTok;
     s.produced = 1;
     // 5.28.1.3 — the resident match key is the prompt token sequence (NOT
@@ -788,6 +804,188 @@ void ContinuousBatcher::commitPrefilledSlot(
         // Keep the slot warm on a clean stop (EOS/maxNew) so a continuation can
         // resume; a cancelled request retires cold.
         retireSlot(slot, /*keepWarm=*/!cancelled);
+    }
+}
+
+void ContinuousBatcher::resetSlotSampling(std::size_t slot) {
+    compute::SamplingParams                    params;
+    std::shared_ptr<model::ToolCallConstraint> constraint;
+    std::vector<std::int32_t>                  prompt;
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        Slot& s = _slots[slot];
+        if (!s.occupied || !s.samplingDirty) {
+            return;
+        }
+        params          = s.sampling;
+        constraint      = s.constraint;
+        prompt          = s.prompt;
+        s.samplingDirty = false;
+    }
+    _engine.setServingSlotSampling(slot, params, std::span<const std::int32_t>(prompt));
+    _engine.setServingSlotToolConstraint(slot, constraint);
+}
+
+std::size_t ContinuousBatcher::advanceSlotPrefill(std::size_t slot, std::size_t budget) {
+    std::vector<std::int32_t>       prompt;
+    std::shared_ptr<ServingRequest> req;
+    std::size_t                     p = 0;
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        const Slot& s = _slots[slot];
+        if (!s.occupied || !s.pendingPrefill) {
+            return 0;
+        }
+        prompt = s.prompt;   // copy: read outside the lock
+        req    = s.req;
+        p      = s.pos;      // prompt tokens already ingested
+    }
+    const std::size_t L = prompt.size();
+    const std::size_t C = _prefillChunk;
+    if (p >= L || budget == 0 || C == 0) {
+        return 0;
+    }
+    const std::size_t xslotDeepest = _xslot ? (L / C) * C : 0;
+
+    std::int32_t  firstTok = -1;
+    TokenLogprobs firstLp;
+    std::size_t   used = 0;
+    try {
+        while (p < L && used < budget) {
+            // Chunk ends at the next C-aligned boundary (or the prompt end), so
+            // checkpoints match the one-shot path even after the decode step has
+            // fed single prompt tokens in between.
+            const std::size_t t    = std::min({budget - used, C - (p % C), L - p});
+            const bool        last = (p + t == L);
+            if (last) {
+                resetSlotSampling(slot);   // no-op unless a discarded draw happened
+            }
+            const std::span<const std::int32_t> chunk{prompt.data() + p, t};
+            const std::int32_t tk = _engine.prefillSlot(
+                slot, chunk, p, last, last ? &firstLp : nullptr);
+            if (last) {
+                firstTok = tk;
+            }
+            p    += t;
+            used += t;
+            if (_warmSlot && (p % C == 0 || p == L)) {
+                _engine.captureSlotSsmCkpt(slot, p);
+            }
+            if (_xslot && p == xslotDeepest && xslotDeepest > 0) {
+                _engine.snapshotSlotToPrefixImage(slot, xslotDeepest, prompt.data());
+            }
+        }
+    } catch (const std::exception& ex) {
+        std::lock_guard<std::mutex> lk(_mtx);
+        Slot& s = _slots[slot];
+        if (s.occupied && s.req == req) {
+            {
+                std::lock_guard<std::mutex> rl(s.req->mtx);
+                s.req->error = std::string("prefill failed: ") + ex.what();
+                s.req->done  = true;
+                s.req->cv.notify_all();
+            }
+            releaseXslotPin(s);
+            endSlotKv(s);
+            s.occupied       = false;
+            s.pendingPrefill = false;
+            s.req.reset();
+            s.prompt.clear();
+        }
+        return used;
+    }
+
+    if (p < L) {
+        std::lock_guard<std::mutex> lk(_mtx);
+        Slot& s = _slots[slot];
+        if (s.occupied && s.req == req) {
+            s.pos = p;
+        }
+        return used;
+    }
+    if (_xslot) {
+        _engine.drainPrefixImageFrees();
+    }
+    commitPrefilledSlot(slot, req, firstTok, std::move(firstLp));
+    return used;
+}
+
+void ContinuousBatcher::runPendingPrefills() {
+    // Snapshot the pending set + whether anything is decoding. An in-band
+    // (mixed-step) prefill in flight disables the budget: those iterations are
+    // driven by runMixedStep, which must never see a pending eager slot.
+    struct Pend {
+        std::size_t slot;
+        std::size_t remain;
+        bool        freshCold;   // nothing ingested yet, prefill from 0
+        std::chrono::steady_clock::time_point admitAt;
+    };
+    std::vector<Pend> pend;
+    bool decoding = false;
+    bool inBand   = false;
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        for (std::size_t i = 0; i < _maxBatch; ++i) {
+            const Slot& s = _slots[i];
+            if (!s.occupied) continue;
+            if (s.pendingPrefill) {
+                pend.push_back({i, s.promptLen - std::min(s.pos, s.promptLen),
+                                s.prefillStart == 0 && s.pos == 0, s.admitAt});
+            } else if (_mixedStep && s.prefillPos < s.promptLen) {
+                inBand = true;
+            } else {
+                decoding = true;
+            }
+        }
+    }
+    if (pend.empty()) {
+        return;
+    }
+    const bool        capped = decoding && !inBand;
+    std::size_t       budget = capped ? _interleaveTokens
+                                      : std::numeric_limits<std::size_t>::max();
+    // First come, first served — a long prompt is not starved by later short ones.
+    std::stable_sort(pend.begin(), pend.end(),
+                     [](const Pend& a, const Pend& b) { return a.admitAt < b.admitAt; });
+
+    // Whole-prompt cold admits that fit the remaining budget go through the
+    // cross-slot batched forward (one ragged forward per contiguous run), as
+    // before; everything else (warm/cross-slot resumes, prompts larger than the
+    // budget, partially ingested slots) advances chunk by chunk.
+    std::vector<std::size_t> batched;
+    std::vector<std::size_t> chunked;
+    {
+        std::size_t left = budget;
+        for (const Pend& pd : pend) {
+            const bool fits = !capped || pd.remain <= left;
+            if (pd.freshCold && (_mixedBatchPrefill || _mixedStep) && fits) {
+                batched.push_back(pd.slot);
+                if (capped) left -= pd.remain;
+            } else {
+                chunked.push_back(pd.slot);
+            }
+        }
+        budget = left;
+    }
+    std::sort(batched.begin(), batched.end());
+    std::size_t r0 = 0;
+    while (r0 < batched.size()) {
+        std::size_t r1 = r0 + 1;
+        while (r1 < batched.size() && batched[r1] == batched[r1 - 1] + 1) {
+            ++r1;
+        }
+        prefillSlotRunBatched(
+            std::span<const std::size_t>{batched.data() + r0, r1 - r0});
+        r0 = r1;
+    }
+    for (std::size_t slot : chunked) {
+        if (budget == 0) {
+            break;
+        }
+        const std::size_t used = advanceSlotPrefill(slot, budget);
+        if (capped) {
+            budget -= std::min(used, budget);
+        }
     }
 }
 
@@ -914,6 +1112,7 @@ bool ContinuousBatcher::runMixedStep() {
     std::vector<std::shared_ptr<ServingRequest>> reqs;
     std::vector<char> prefilling, finishesPrefill;             // per slot flags
     std::vector<std::size_t> newPrefillPos;
+    std::vector<std::size_t> resetMixed;   // 5.21.21 sampling re-apply before forward
 
     {
         std::lock_guard<std::mutex> lk(_mtx);
@@ -958,12 +1157,24 @@ bool ContinuousBatcher::runMixedStep() {
                 prefilling[i]      = 1;
                 newPrefillPos[i]   = s.prefillPos + c;
                 finishesPrefill[i] = (newPrefillPos[i] == s.promptLen) ? 1 : 0;
+                // 5.21.21 — an unfinished chunk's draw is discarded but still
+                // advances the grammar/penalty state: re-apply it before the
+                // chunk that yields the first real token.
+                if (!finishesPrefill[i]) {
+                    s.samplingDirty = true;
+                } else if (s.samplingDirty) {
+                    resetMixed.push_back(i);
+                }
             } else {
                 chunkStore[i] = { s.lastTok };   // decode: single token at pos
                 chunks[i]     = std::span<const std::int32_t>(chunkStore[i]);
                 startPos[i]   = s.pos;
             }
         }
+    }
+
+    for (std::size_t si : resetMixed) {
+        resetSlotSampling(si);
     }
 
     std::vector<std::int32_t> outTok(nActive, -1);
@@ -1076,6 +1287,7 @@ void ContinuousBatcher::workerLoop() {
     while (true) {
         std::size_t nActive = 0;
         std::vector<std::size_t> toPrefill;   // slots admitted this iter (chunked)
+        std::vector<std::size_t> ssmRestore;  // 5.21.21 pending warm/xslot resumes
         {
             std::unique_lock<std::mutex> lk(_mtx);
 
@@ -1116,6 +1328,17 @@ void ContinuousBatcher::workerLoop() {
                 }
                 prefillPressure = (_waiting.size() > nFree);
             }
+            // 5.21.21 — while an eager prefill is still pending (interleaved with
+            // decode), admit new cold slots eagerly too: an in-band mixed-step
+            // prefill must never run alongside a pending eager slot.
+            if (_prefillInterleave && prefillPressure) {
+                for (std::size_t i = 0; i < _maxBatch; ++i) {
+                    if (_slots[i].occupied && _slots[i].pendingPrefill) {
+                        prefillPressure = false;
+                        break;
+                    }
+                }
+            }
 
             // Admit waiting requests into free slots (lowest index first so
             // the active set stays a tight prefix). 5.21 Tier 1: cap admits per
@@ -1141,6 +1364,19 @@ void ContinuousBatcher::workerLoop() {
 
             admitColdSlots(admitted, toPrefill, prefillPressure);
 
+            // 5.21.21 — eager admits become PENDING: runPendingPrefills ingests
+            // them under the decode-interleave budget; `pos` tracks progress.
+            if (_prefillInterleave) {
+                for (std::size_t si : toPrefill) {
+                    Slot& s = _slots[si];
+                    s.pendingPrefill = true;
+                    s.pos            = s.prefillStart;
+                    if (s.prefillStart > 0) {
+                        ssmRestore.push_back(si);
+                    }
+                }
+            }
+
             for (std::size_t i = 0; i < _maxBatch; ++i) {
                 if (_slots[i].occupied) nActive = i + 1;
             }
@@ -1163,7 +1399,21 @@ void ContinuousBatcher::workerLoop() {
         // slots must still prefill in a dedicated BATCHED forward (not one serial
         // single-slot forward each), else the pressure gate would regress prefill
         // throughput back to the pre-5.21 serialization.
-        if (_mixedBatchPrefill || _mixedStep) {
+        if (_prefillInterleave) {
+            // 5.21.21 — warm/cross-slot resumes: put the interior checkpoint's
+            // SSM state back before the first chunk or fed token touches the slot
+            // (same restore prefillSlotAdmitted does; queued on the stream).
+            for (std::size_t si : ssmRestore) {
+                std::size_t start = 0;
+                {
+                    std::lock_guard<std::mutex> lk(_mtx);
+                    if (!_slots[si].occupied) continue;
+                    start = _slots[si].prefillStart;
+                }
+                _engine.restoreSlotSsmCkptAtPos(si, start);
+            }
+            runPendingPrefills();
+        } else if (_mixedBatchPrefill || _mixedStep) {
             // 5.21-III MULTI-SLOT — batch each maximal CONTIGUOUS run of admitted
             // slots into ragged forwards. toPrefill is ascending (admit loop
             // iterates slot index ascending), so a run breaks only at a gap.
@@ -1195,7 +1445,7 @@ void ContinuousBatcher::workerLoop() {
             {
                 std::lock_guard<std::mutex> lk(_mtx);
                 for (std::size_t i = 0; i < _maxBatch; ++i) {
-                    if (_slots[i].occupied &&
+                    if (_slots[i].occupied && !_slots[i].pendingPrefill &&
                         _slots[i].prefillPos < _slots[i].promptLen) {
                         anyPrefilling = true;
                         break;
@@ -1213,6 +1463,7 @@ void ContinuousBatcher::workerLoop() {
         // outside it so submitters never block on a decode iteration.
         // Re-taken after prefill: a slot may have retired (eos on the first
         // token / cancel) and prefilled slots now sit at pos==promptLen.
+        std::vector<std::size_t> resetBeforeStep;   // 5.21.21 final fed prompt token
         {
             std::unique_lock<std::mutex> lk(_mtx);
             nActive = 0;
@@ -1232,12 +1483,27 @@ void ContinuousBatcher::workerLoop() {
                     st.token    = (p < s.promptLen) ? s.prompt[p] : s.lastTok;
                     st.pos      = static_cast<std::int32_t>(p);
                     st.seqStart = (p == 0);
+                    // 5.21.21 — a pending eager prefill rides along as a
+                    // prompt-feeding row. Its draw is discarded unless this is
+                    // the last prompt token, which yields the first real token
+                    // (sampling state re-applied first if a discard happened).
+                    if (s.pendingPrefill) {
+                        if (p + 1 < s.promptLen) {
+                            _slots[i].samplingDirty = true;
+                        } else if (s.samplingDirty) {
+                            resetBeforeStep.push_back(i);
+                        }
+                    }
                 } else {
                     // Idle hole inside the prefix: fresh 1-token dummy.
                     st.token = 0; st.pos = 0; st.seqStart = true;
                 }
                 steps[i] = st;
             }
+        }
+
+        for (std::size_t si : resetBeforeStep) {
+            resetSlotSampling(si);
         }
 
         toks.assign(nActive, 0);
@@ -1262,6 +1528,13 @@ void ContinuousBatcher::workerLoop() {
 
         // Distribute sampled tokens + retire finished requests.
         bool freedSlot = false;
+        struct FedDone {
+            std::size_t                     slot;
+            std::shared_ptr<ServingRequest> req;
+            std::int32_t                    tok;
+            TokenLogprobs                   lp;
+        };
+        std::vector<FedDone> fedDone;   // 5.21.21 pending prefills completed here
         {
             std::lock_guard<std::mutex> lk(_mtx);
             for (std::size_t i = 0; i < nActive; ++i) {
@@ -1288,6 +1561,18 @@ void ContinuousBatcher::workerLoop() {
                 // shares the prompt prefix anyway (the reply does not re-tokenise
                 // identically). Decode still advances the live SSM sub-slab; the
                 // checkpoint copy taken at commit preserves the promptLen state.
+
+                // 5.21.21 — pending eager prefill: the step ingested prompt[pos].
+                // The last prompt token's draw is the first generated token —
+                // committed below like the chunked path's (outside the lock).
+                if (s.pendingPrefill) {
+                    if (s.pos + 1 >= s.promptLen) {
+                        fedDone.push_back({i, s.req, toks[i], std::move(lps[i])});
+                    } else {
+                        ++s.pos;
+                    }
+                    continue;
+                }
 
                 const bool isGen = (s.pos + 1 >= s.promptLen);
                 if (isGen) {
@@ -1321,6 +1606,30 @@ void ContinuousBatcher::workerLoop() {
                 }
                 ++s.pos;
             }
+        }
+        // 5.21.21 — the decode step ingested the final prompt token of these
+        // pending slots: the live SSM state now sits at promptLen. Take the
+        // end-of-prompt checkpoint / cross-slot snapshot the chunked path would
+        // have taken, then commit exactly like a chunked prefill.
+        for (FedDone& fd : fedDone) {
+            std::vector<std::int32_t> prompt;
+            {
+                std::lock_guard<std::mutex> lk(_mtx);
+                const Slot& s = _slots[fd.slot];
+                if (!s.occupied || s.req != fd.req) continue;
+                if (_xslot) prompt = s.prompt;
+                else        prompt.resize(s.promptLen);
+            }
+            const std::size_t L = prompt.size();
+            if (_warmSlot) {
+                _engine.captureSlotSsmCkpt(fd.slot, L);
+            }
+            if (_xslot && _prefillChunk > 0 && L > 0 && L % _prefillChunk == 0) {
+                // Deferred LRU frees drain after the next chunked prefill flush.
+                _engine.snapshotSlotToPrefixImage(fd.slot, L, prompt.data());
+            }
+            commitPrefilledSlot(fd.slot, fd.req, fd.tok, std::move(fd.lp));
+            freedSlot = true;   // commit may retire (EOS / maxNew) — wake admits
         }
         if (freedSlot) {
             _cv.notify_all();  // a slot opened — let waiting requests admit
@@ -1364,6 +1673,10 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                     s.produced     = 0;
                     s.stopIds      = std::move(it->stopIds);
                     s.prefillPos   = 0;
+                    s.pendingPrefill = false;
+                    s.samplingDirty  = false;
+                    s.sampling       = it->sampling;
+                    s.constraint     = it->constraint;
                     s.prefillStart = reusePos;   // resume from the interior checkpoint
                     s.admitAt      = std::chrono::steady_clock::now();
                     _engine.setServingSlotSampling(
@@ -1426,6 +1739,10 @@ void ContinuousBatcher::admitCrossSlots(std::size_t& admitted,
                     s.produced     = 0;
                     s.stopIds      = std::move(it->stopIds);
                     s.prefillPos   = 0;
+                    s.pendingPrefill = false;
+                    s.samplingDirty  = false;
+                    s.sampling       = it->sampling;
+                    s.constraint     = it->constraint;
                     s.prefillStart = xpos;   // KV+SSM for [0,xpos) copied in
                     s.admitAt      = std::chrono::steady_clock::now();
                     _engine.setServingSlotSampling(
@@ -1512,6 +1829,10 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                 s.produced  = 0;
                 s.stopIds   = std::move(p.stopIds);
                 s.prefillPos = 0;   // 5.21-III mixed step: start prefilling in-band
+                s.pendingPrefill = false;
+                s.samplingDirty  = false;
+                s.sampling       = p.sampling;
+                s.constraint     = p.constraint;
                 if (_kvBudget.enabled()) {
                     _kvBudget.onAdmit(i, need);   // 5.34.35
                 }
