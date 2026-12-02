@@ -114,7 +114,7 @@ Err compare(const std::vector<float>& a, const std::vector<float>& ref) {
 class Workspace {
 public:
     Workspace(compute::cuda::GpuOps& ops, std::size_t nSeqIn, std::size_t tIn,
-              std::size_t cIn, std::mt19937& g, bool unfusedCompare)
+              std::size_t cIn, std::mt19937& g)
         : _ops(ops), nSeq(nSeqIn), T(tIn), C(cIn), rows(nSeqIn * tIn),
           inRows(nSeqIn * (tIn + kDConv - 1)), maxChunks((tIn + cIn - 1) / cIn) {
         const std::size_t f = sizeof(float);
@@ -125,11 +125,10 @@ public:
         q = ops.allocate(rows * kHv * kS * f);
         k = ops.allocate(rows * kHv * kS * f);
         v = ops.allocate(rows * kHv * kS * f);
-        if (unfusedCompare) {
-            q2 = ops.allocate(rows * kHv * kS * f);
-            k2 = ops.allocate(rows * kHv * kS * f);
-            v2 = ops.allocate(rows * kHv * kS * f);
-        }
+        // q2/k2/v2: alternate q/k/v for the unfused and 5.21.18 direct checks.
+        q2 = ops.allocate(rows * kHv * kS * f);
+        k2 = ops.allocate(rows * kHv * kS * f);
+        v2 = ops.allocate(rows * kHv * kS * f);
         alphaRaw = ops.allocate(rows * kHv * f);
         betaRaw  = ops.allocate(rows * kHv * f);
         beta     = ops.allocate(rows * kHv * f);
@@ -224,6 +223,21 @@ public:
                                    k.as<float>(), v.as<float>(), rows, nSeq,
                                    kHk, kHv, kS, kConvDim, kKeyDim, kDConv, kEps);
     }
+    /// 5.21.18 pack-free variant (prod default): window read from convState +
+    /// qkvMixed; toAlt writes q2/k2/v2 for the bit-identity check.
+    void convSplitDirect(bool toAlt) {
+        _ops.gdnConvSplitFuseDirectAsync(
+            convState.as<float>(), qkvMixed.as<float>(), convW.as<float>(),
+            seqOff(), toAlt ? q2.as<float>() : q.as<float>(),
+            toAlt ? k2.as<float>() : k.as<float>(),
+            toAlt ? v2.as<float>() : v.as<float>(), rows, nSeq, kHk, kHv, kS,
+            kConvDim, kKeyDim, kDConv, kEps);
+    }
+    void saveDirect() {
+        _ops.gdnConvSaveDirectAsync(qkvMixed.as<float>(), convState.as<float>(),
+                                    nSeq, kConvDim, kDConv, nullptr, seqT(),
+                                    seqOff());
+    }
     void convK() {
         _ops.causalConv1dSiluBatchedAsync(convInput.as<float>(), convW.as<float>(),
                                           convOut.as<float>(), nSeq, T, kConvDim,
@@ -265,12 +279,22 @@ public:
             betaRaw.as<float>(), ssmA.as<float>(), ssmDt.as<float>(),
             stateAr.as<float>(), outAr.as<float>(), shape);
     }
-    /// The exact prod ragged chunked sequence (CONV_BATCHPACK + CONV_SPLIT_FUSE
-    /// + GATE_FUSE materialisation + K0/K1/K2), minus the projections.
+    /// The pre-5.21.18 prod ragged chunked sequence (CONV_BATCHPACK +
+    /// CONV_SPLIT_FUSE + GATE_FUSE materialisation + K0/K1/K2), minus the
+    /// projections.
     void prodPipeline() {
         pack();
         convSplitFused();
         save();
+        gate();
+        k0(C);
+        k1(C);
+        k2fwd(C);
+    }
+    /// 5.21.18 prod sequence: no pack, direct split, in-place save after it.
+    void prodPipelineDirect() {
+        convSplitDirect(false);
+        saveDirect();
         gate();
         k0(C);
         k1(C);
@@ -379,13 +403,14 @@ void runPipelineSweep(compute::cuda::GpuOps& ops,
     std::printf("[gdnbench-csv] mode,T,nSeq,pack,convsplit_fused,conv_k,split,"
                 "save,gate,k0,k1,k2,chunk_sum,ar,pipe_gpu,pipe_enq_us,pipe_wall,"
                 "k2_tflops,k2_G,k2_waves,out_rel,state_rel,ar_cpu_rel,"
-                "unfused_qkv_maxabs\n");
+                "unfused_qkv_maxabs,direct_split,direct_save,pipe_direct_gpu,"
+                "direct_qkv_maxabs,direct_save_maxabs\n");
 
     for (std::size_t T : Ts) {
         for (std::size_t nSeq : nSeqs) {
             const std::size_t rows = nSeq * T;
             const bool unfusedCmp = rows <= 8192;
-            Workspace w(ops, nSeq, T, C, g, unfusedCmp);
+            Workspace w(ops, nSeq, T, C, g);
 
             // ---- numerics first, on fresh inputs ----
             w.resetState();
@@ -432,6 +457,34 @@ void runPipelineSweep(compute::cuda::GpuOps& ops,
                 }
             }
 
+            // 5.21.18: the pack-free split + in-place save must be BIT-identical
+            // to pack + packed split + packed save (convState still holds the
+            // tail the pack above read; the numerics block never saved).
+            const std::size_t nConvSt = nSeq * (kDConv - 1) * kConvDim;
+            double directQkvMax = 0.0, directSaveMax = 0.0;
+            {
+                w.convSplitDirect(true);
+                ops.flush();
+                const Err dq = compare(w.download(w.q2, nOut), w.download(w.q, nOut));
+                const Err dk = compare(w.download(w.k2, nOut), w.download(w.k, nOut));
+                const Err dv = compare(w.download(w.v2, nOut), w.download(w.v, nOut));
+                directQkvMax = std::max({dq.maxAbs, dk.maxAbs, dv.maxAbs});
+                if (!dq.finite || !dk.finite || !dv.finite) {
+                    directQkvMax = 1.0e30;
+                }
+                const auto tail0 = w.download(w.convState, nConvSt);
+                w.save();                                   // packed reference
+                ops.flush();
+                const auto tailPacked = w.download(w.convState, nConvSt);
+                w.upload(w.convState, tail0);
+                w.saveDirect();
+                ops.flush();
+                const auto tailDirect = w.download(w.convState, nConvSt);
+                directSaveMax = compare(tailDirect, tailPacked).maxAbs;
+                w.upload(w.convState, tail0);
+                ops.flush();
+            }
+
             // Unfused conv.k + split must reproduce the fused kernel's q/k/v.
             double unfusedMax = -1.0;
             if (unfusedCmp) {
@@ -451,6 +504,8 @@ void runPipelineSweep(compute::cuda::GpuOps& ops,
             const Timing tConvK = tm.run([&] { w.convK(); });
             const Timing tSplit = tm.run([&] { w.split(false); });
             const Timing tSave  = tm.run([&] { w.save(); });
+            const Timing tDirSplit = tm.run([&] { w.convSplitDirect(false); });
+            const Timing tDirSave  = tm.run([&] { w.saveDirect(); });
             const Timing tGate  = tm.run([&] { w.gate(); });
             const Timing tK0    = tm.run([&] { w.k0(C); });
             const Timing tK1    = tm.run([&] { w.k1(C); });
@@ -458,6 +513,7 @@ void runPipelineSweep(compute::cuda::GpuOps& ops,
             const Timing tAr    = tm.run([&] { w.ar(); });
             const Timing tPipe  = tm.run([&] { w.prodPipeline(); });
             const double wall   = tm.wallMs([&] { w.prodPipeline(); });
+            const Timing tPipeD = tm.run([&] { w.prodPipelineDirect(); });
 
             const double chunkSum = tK0.gpuMs + tK1.gpuMs + tK2.gpuMs;
             const double tflops =
@@ -476,7 +532,10 @@ void runPipelineSweep(compute::cuda::GpuOps& ops,
             std::printf("[gdnbench]           k2: %.2f TFLOP/s, G=%zu workers "
                         "(%.2f waves/%d SM), items/worker=%.2f | numerics vs "
                         "AR: out rel %.2e  state rel %.2e%s | AR vs CPU %s | "
-                        "fused vs unfused conv max|d| %s\n",
+                        "fused vs unfused conv max|d| %s\n"
+                        "[gdnbench]           5.21.18 direct: split %6.3f "
+                        "save %5.3f | pipe %7.3f ms (pack path %7.3f, %.1f%%) | "
+                        "bit-identity q/k/v max|d| %.3e  tail max|d| %.3e%s\n",
                         tflops, G, waves, sms,
                         static_cast<double>(nSeq * kHv) / static_cast<double>(G),
                         eOut.rel(), eSt.rel(),
@@ -484,15 +543,23 @@ void runPipelineSweep(compute::cuda::GpuOps& ops,
                         arCpuRel < 0.0 ? "n/a"
                                        : (std::to_string(arCpuRel)).c_str(),
                         unfusedMax < 0.0 ? "n/a"
-                                         : (std::to_string(unfusedMax)).c_str());
+                                         : (std::to_string(unfusedMax)).c_str(),
+                        tDirSplit.gpuMs, tDirSave.gpuMs, tPipeD.gpuMs,
+                        tPipe.gpuMs,
+                        100.0 * (tPipeD.gpuMs - tPipe.gpuMs) / tPipe.gpuMs,
+                        directQkvMax, directSaveMax,
+                        (directQkvMax == 0.0 && directSaveMax == 0.0)
+                            ? "" : "  NOT BIT-IDENTICAL");
             std::printf("[gdnbench-csv] %s,%zu,%zu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
                         "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f,%.4f,%.3f,%zu,%.3f,"
-                        "%.3e,%.3e,%.3e,%.3e\n",
+                        "%.3e,%.3e,%.3e,%.3e,%.4f,%.4f,%.4f,%.3e,%.3e\n",
                         tcMode ? "tc" : "scalar", T, nSeq, tPack.gpuMs,
                         tFuse.gpuMs, tConvK.gpuMs, tSplit.gpuMs, tSave.gpuMs,
                         tGate.gpuMs, tK0.gpuMs, tK1.gpuMs, tK2.gpuMs, chunkSum,
                         tAr.gpuMs, tPipe.gpuMs, tPipe.enqueueUs, wall, tflops, G,
-                        waves, eOut.rel(), eSt.rel(), arCpuRel, unfusedMax);
+                        waves, eOut.rel(), eSt.rel(), arCpuRel, unfusedMax,
+                        tDirSplit.gpuMs, tDirSave.gpuMs, tPipeD.gpuMs,
+                        directQkvMax, directSaveMax);
             std::fflush(stdout);
         }
     }
@@ -524,7 +591,7 @@ void runChunkSweep(compute::cuda::GpuOps& ops,
                                 T, nSeq, C);
                     continue;
                 }
-                Workspace w(ops, nSeq, T, C, g, false);
+                Workspace w(ops, nSeq, T, C, g);
                 w.resetState();
                 w.pack();
                 w.convSplitFused();

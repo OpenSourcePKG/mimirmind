@@ -2023,6 +2023,17 @@ void Qwen3_5MoeBackend::runGdnConvAndSplit(const BatchedDecodeCtx& ctx,
     // kernel builds every slot's [conv-tail | tokens] block in ONE launch;
     // pure copies = bit-identical. The rare seqStart state-zeroing keeps its
     // original order (before the pack reads the state).
+    // 5.18.21.6: when the fused conv+split path is active, the conv1d-silu is
+    // computed on the fly inside the split kernel (no qkvMixed round-trip), so
+    // the standalone conv.k launch is skipped. Ragged + conv-batch-pack only
+    // (the fused kernel reads convInput via the ragged convInOff/seqOff layout).
+    const bool convSplitFused =
+        _gdnConvSplitFuse && ragged && _gdnConvBatchPack && S <= 1024;
+    // 5.21.18: the fused kernel can also read its window straight from the
+    // conv tail + qkvMixed, so the pack copy is skipped and the tail save runs
+    // in place AFTER the split (bit-identical; d_conv <= 9 register tail).
+    const bool convDirect =
+        convSplitFused && _gdnConvDirect && dConv >= 2 && dConv - 1 <= 8;
     if (_gdnConvBatchPack) {
         for (std::size_t seq = 0; seq < nSeq; ++seq) {
             const bool frozen = ctx.activeMaskHost != nullptr
@@ -2031,12 +2042,14 @@ void Qwen3_5MoeBackend::runGdnConvAndSplit(const BatchedDecodeCtx& ctx,
                 _ops.zeroAsync(convBase + seq * convStateElems, convStateElems);
             }
         }
-        _ops.gdnConvPackBatchedAsync(
-            convBase, qkvMixed, convInput, nSeq,
-            ragged ? ctx.maxSeqT : 1, convDim, dConv,
-            ragged ? ctx.seqTDev : nullptr,
-            ragged ? ctx.convInOffDev : nullptr,
-            ragged ? ctx.seqOffDev : nullptr);
+        if (!convDirect) {
+            _ops.gdnConvPackBatchedAsync(
+                convBase, qkvMixed, convInput, nSeq,
+                ragged ? ctx.maxSeqT : 1, convDim, dConv,
+                ragged ? ctx.seqTDev : nullptr,
+                ragged ? ctx.convInOffDev : nullptr,
+                ragged ? ctx.seqOffDev : nullptr);
+        }
     } else {
         std::size_t inRowRun = 0, tokRun = 0;
         for (std::size_t seq = 0; seq < nSeq; ++seq) {
@@ -2058,12 +2071,6 @@ void Qwen3_5MoeBackend::runGdnConvAndSplit(const BatchedDecodeCtx& ctx,
             tokRun   += Tslot;
         }
     }
-    // 5.18.21.6: when the fused conv+split path is active, the conv1d-silu is
-    // computed on the fly inside the split kernel (no qkvMixed round-trip), so
-    // this standalone conv.k launch is skipped. Ragged + conv-batch-pack only
-    // (the fused kernel reads convInput via the ragged convInOff/seqOff layout).
-    const bool convSplitFused =
-        _gdnConvSplitFuse && ragged && _gdnConvBatchPack && S <= 1024;
     if (!convSplitFused) {
         _ops.profileSection("gdn.conv.k");   // 5.21.12: conv1d-silu sub-split
         _ops.causalConv1dSiluBatchedAsync(
@@ -2078,7 +2085,10 @@ void Qwen3_5MoeBackend::runGdnConvAndSplit(const BatchedDecodeCtx& ctx,
     // last stateRows of [state | Tslot tokens] start at row Tslot).
     // 5.21-I: a frozen slot keeps its conv tail byte-identical (skip the save).
     // 5.18.10.2: batched save kernel (frozen skip via device activeMask).
-    if (_gdnConvBatchPack) {
+    // 5.21.18: the direct path saves after the split instead (see below).
+    if (convDirect) {
+        // nothing here: the old tail is still read by the direct split.
+    } else if (_gdnConvBatchPack) {
         _ops.gdnConvSaveBatchedAsync(
             convInput, convBase, nSeq,
             ragged ? ctx.maxSeqT : 1, convDim, dConv,
@@ -2104,7 +2114,17 @@ void Qwen3_5MoeBackend::runGdnConvAndSplit(const BatchedDecodeCtx& ctx,
     // --- split conv into q/k/v (+ GQA repeat H_k -> H_v) + q/k L2-norm ---
     // GDN-Inc 2b: one fused launch (gather q/k/v + norm q/k) vs 3 gathers + 2 norms.
     _ops.profileSection("gdn.split");   // 5.21.12: gather+L2norm sub-split
-    if (convSplitFused) {
+    if (convDirect) {
+        // 5.21.18: fused conv1d-silu + split reading convState + qkvMixed
+        // directly, then the in-place tail save (must follow the split).
+        _ops.gdnConvSplitFuseDirectAsync(
+            convBase, qkvMixed, static_cast<const float*>(convW.usmPtr),
+            ctx.seqOffDev, qBuf, kBuf, vBuf,
+            nRow, nSeq, hK, hV, S, convDim, keyDim, dConv, eps);
+        _ops.profileSection("gdn.conv.save");
+        _ops.gdnConvSaveDirectAsync(qkvMixed, convBase, nSeq, convDim, dConv,
+                                    ctx.activeMask, ctx.seqTDev, ctx.seqOffDev);
+    } else if (convSplitFused) {
         // 5.18.21.6: fused conv1d-silu + gather + q/k L2-norm in one launch,
         // reading convInput directly (skips the qkvMixed write+read).
         _ops.gdnConvSplitFuseAsync(

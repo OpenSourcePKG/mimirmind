@@ -145,6 +145,10 @@ Qwen3_5Backend::Qwen3_5Backend(const model::LlmConfig&       config,
     if (const char* csf = std::getenv("MIMIRMIND_GDN_CONV_SPLIT_FUSE")) {
         _gdnConvSplitFuse = (csf[0] == '1' && csf[1] == '\0');
     }
+    // 5.21.18: pack-free fused conv+split (bit-identical) — default ON.
+    if (const char* cd = std::getenv("MIMIRMIND_GDN_CONV_DIRECT")) {
+        _gdnConvDirect = !(cd[0] == '0' && cd[1] == '\0');
+    }
     _gdnQkvzW.resize(_config.blockCount);
     _gdnBaW.resize(_config.blockCount);
     if (const char* w13 = std::getenv("MIMIRMIND_MOE_W13_FUSE")) {
@@ -194,6 +198,30 @@ Qwen3_5Backend::Qwen3_5Backend(const model::LlmConfig&       config,
         } else {
             MM_LOG_WARN("qwen35moe",
                         "MIMIRMIND_GDN_CHUNK_MIN_T='{}' ignored (need >= 2)", mt);
+        }
+    }
+    // 5.21.17 footgun guard: only the tensor-core chunk kernels (K1 TF32 Gram
+    // + blocked inverse, K2 bf16 wmma; MIMIRMIND_GDN_CHUNK_TC=1, S==128) beat
+    // the AR recurrence. The scalar chunk kernels are 1.9x SLOWER than AR on
+    // serving prefill (5.21.15 audit), so a chunk flag without TC (or a state
+    // size the TC kernels do not cover) is a silent regression. Fall back to
+    // AR unless MIMIRMIND_GDN_CHUNK_SCALAR=1 explicitly asks for the scalar
+    // pipeline (parity / A/B work).
+    if (_gdnChunkMinT != kGdnChunkMinTDefault) {
+        const char* tc = std::getenv("MIMIRMIND_GDN_CHUNK_TC");
+        const bool tcOn = tc != nullptr && tc[0] != '0';
+        const bool tcShape = _config.ssmStateSize == 128;
+        const char* sc = std::getenv("MIMIRMIND_GDN_CHUNK_SCALAR");
+        const bool scalarOk = sc != nullptr && sc[0] == '1' && sc[1] == '\0';
+        if (!(tcOn && tcShape) && !scalarOk) {
+            MM_LOG_WARN("qwen35moe",
+                        "GatedDeltaNet chunked prefill requested but the "
+                        "tensor-core kernels are not active (GDN_CHUNK_TC={}, "
+                        "S={}); the scalar chunk path is slower than AR -> "
+                        "using AR. Set MIMIRMIND_GDN_CHUNK_SCALAR=1 to force "
+                        "the scalar chunk pipeline.",
+                        tcOn ? "on" : "off", _config.ssmStateSize);
+            _gdnChunkMinT = kGdnChunkMinTDefault;
         }
     }
     for (std::size_t i = 0; i < 4; ++i) {

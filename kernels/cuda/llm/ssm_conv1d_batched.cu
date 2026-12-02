@@ -129,6 +129,102 @@ void gdn_conv_pack_batched(
 //   kern      : [channels, K]
 //   q/k/vOut  : [nRow, dstHeads, S]
 // Launch: grid = nRow*dstHeads, block = S, shared = 2*S floats + 1 int (winRow).
+// Owning slot of compact token tGlobal: seqOff[seq] <= tGlobal < seqOff[seq+1]
+// (nSeq small). seqOff may hold only nSeq start offsets, so the last seq's upper
+// bound is nRow (never read seqOff[nSeq]).
+__device__ __forceinline__ int gdn_owning_seq(int tGlobal, const int* seqOff,
+                                              int nSeq, int nRow)
+{
+    int seq = nSeq - 1;
+    for (int e = 0; e < nSeq; ++e) {
+        const int lo = seqOff[e];
+        const int hi = (e + 1 < nSeq) ? seqOff[e + 1] : nRow;
+        if (tGlobal >= lo && tGlobal < hi) { seq = e; break; }
+    }
+    return seq;
+}
+
+// Window-row loaders for gdn_conv_split_fuse_body: at(kk, c) returns channel c
+// of conv-window row kk (0..K-1) for the block's token.
+struct GdnPackedWindow {            // packed [state | tokens] convInput block
+    const float* convInput;
+    int          winRow;
+    int          channels;
+    __device__ __forceinline__ float at(int kk, int c) const {
+        return convInput[(size_t)(winRow + kk) * channels + c];
+    }
+};
+struct GdnDirectWindow {            // 5.21.18: state tail + qkvMixed, no pack
+    const float* convState;         // [nSeq, K-1, channels]
+    const float* qkvMixed;          // [nRow, channels]
+    int          seq;
+    int          tLocal;            // token index inside its slot
+    int          tokBase;           // seqOff[seq]
+    int          stateRows;         // K-1
+    int          channels;
+    __device__ __forceinline__ float at(int kk, int c) const {
+        const int j = tLocal + kk;  // row of the virtual [state | tokens] block
+        return (j < stateRows)
+            ? convState[((size_t)seq * stateRows + j) * channels + c]
+            : qkvMixed[(size_t)(tokBase + j - stateRows) * channels + c];
+    }
+};
+
+// Shared math of the fused conv1d-silu + split kernels (identical operation
+// order for both loaders, so the packed and the direct variant are
+// bit-identical: the loader only changes WHERE a value is read from).
+template <typename Window>
+__device__ __forceinline__ void gdn_conv_split_fuse_body(
+    const Window&             win,
+    const float* __restrict__ kern,
+    float*       __restrict__ qOut,
+    float*       __restrict__ kOut,
+    float*       __restrict__ vOut,
+    float*                    smem,
+    const int                 rowIdx,
+    const int                 h,
+    const int                 srcHeadsKV,
+    const int                 S,
+    const int                 keyDim,
+    const int                 K,
+    const float               eps)
+{
+    const int s = threadIdx.x;                      // one element per thread (s < S)
+    const int srcHeadKV = h % srcHeadsKV;           // GQA repeat for q/k
+    const int cq = srcHeadKV * S + s;               // q channel
+    const int ck = keyDim + srcHeadKV * S + s;      // k channel
+    const int cv = 2 * keyDim + h * S + s;          // v channel (no repeat)
+
+    // inline causal conv1d + SiLU for the three channels (byte-identical math).
+    float aq = 0.0f, ak = 0.0f, av = 0.0f;
+    for (int kk = 0; kk < K; ++kk) {
+        aq += win.at(kk, cq) * kern[(size_t)cq * K + kk];
+        ak += win.at(kk, ck) * kern[(size_t)ck * K + kk];
+        av += win.at(kk, cv) * kern[(size_t)cv * K + kk];
+    }
+    const float xq = aq / (1.0f + expf(-aq));       // SiLU
+    const float xk = ak / (1.0f + expf(-ak));
+    const float xv = av / (1.0f + expf(-av));
+
+    smem[s]     = xq * xq;
+    smem[S + s] = xk * xk;
+    __syncthreads();
+    for (int off = S >> 1; off > 0; off >>= 1) {
+        if (s < off) {
+            smem[s]     += smem[s + off];
+            smem[S + s] += smem[S + s + off];
+        }
+        __syncthreads();
+    }
+    const float qScale = 1.0f / fmaxf(sqrtf(smem[0]), eps);
+    const float kScale = 1.0f / fmaxf(sqrtf(smem[S]), eps);
+
+    const size_t dstRow = (size_t)rowIdx * S;
+    qOut[dstRow + s] = xq * qScale;
+    kOut[dstRow + s] = xk * kScale;
+    vOut[dstRow + s] = xv;
+}
+
 extern "C" __global__ __launch_bounds__(1024)
 void gdn_conv_split_fuse(
     const float* __restrict__ convInput,
@@ -154,59 +250,66 @@ void gdn_conv_split_fuse(
     }
     const int h       = rowIdx % dstHeads;
     const int tGlobal = rowIdx / dstHeads;
-    const int s       = threadIdx.x;                // one element per thread (s < S)
 
     extern __shared__ float smem[];                 // [0,S): q sq | [S,2S): k sq
     __shared__ int winRow;
-    if (s == 0) {
-        // find owning seq: seqOff[seq] <= tGlobal < seqOff[seq+1]  (nSeq small).
-        // seqOff may hold only nSeq start offsets, so the last seq's upper bound
-        // is nRow (never read seqOff[nSeq]).
-        int seq = nSeq - 1;
-        for (int e = 0; e < nSeq; ++e) {
-            const int lo = seqOff[e];
-            const int hi = (e + 1 < nSeq) ? seqOff[e + 1] : nRow;
-            if (tGlobal >= lo && tGlobal < hi) { seq = e; break; }
-        }
+    if (threadIdx.x == 0) {
+        const int seq = gdn_owning_seq(tGlobal, seqOff, nSeq, nRow);
         winRow = convInOff[seq] + (tGlobal - seqOff[seq]);
     }
     __syncthreads();
-    const int wr = winRow;
+    const GdnPackedWindow win{convInput, winRow, channels};
+    gdn_conv_split_fuse_body(win, kern, qOut, kOut, vOut, smem, rowIdx, h,
+                             srcHeadsKV, S, keyDim, K, eps);
+}
 
-    const int srcHeadKV = h % srcHeadsKV;           // GQA repeat for q/k
-    const int cq = srcHeadKV * S + s;               // q channel
-    const int ck = keyDim + srcHeadKV * S + s;      // k channel
-    const int cv = 2 * keyDim + h * S + s;          // v channel (no repeat)
-
-    // inline causal conv1d + SiLU for the three channels (byte-identical math).
-    float aq = 0.0f, ak = 0.0f, av = 0.0f;
-    for (int kk = 0; kk < K; ++kk) {
-        const size_t inRow = (size_t)(wr + kk) * channels;
-        aq += convInput[inRow + cq] * kern[(size_t)cq * K + kk];
-        ak += convInput[inRow + ck] * kern[(size_t)ck * K + kk];
-        av += convInput[inRow + cv] * kern[(size_t)cv * K + kk];
+// 5.21.18 — gdn_conv_split_fuse WITHOUT the gdn_conv_pack_batched staging copy:
+// the conv window is read straight from the slot's rolling conv tail
+// (convState, rows 0..K-2 of the virtual [state | tokens] block) and from the
+// compact projection output qkvMixed (token rows). Same values in the same
+// operation order as the packed kernel => bit-identical q/k/v; the pack
+// launch and its [sum(K-1+Tslot), channels] write+read disappear.
+// convState must NOT be overwritten before this kernel runs: the caller issues
+// gdn_conv_save_direct AFTER it.
+// Launch: grid = nRow*dstHeads, block = S, shared = 2*S floats + 3 ints.
+extern "C" __global__ __launch_bounds__(1024)
+void gdn_conv_split_fuse_direct(
+    const float* __restrict__ convState,   // [nSeq, K-1, channels]
+    const float* __restrict__ qkvMixed,    // [nRow, channels]
+    const float* __restrict__ kern,
+    const int*   __restrict__ seqOff,      // [nSeq] compact-token start per seq
+    float*       __restrict__ qOut,
+    float*       __restrict__ kOut,
+    float*       __restrict__ vOut,
+    const int                 nRow,
+    const int                 nSeq,
+    const int                 srcHeadsKV,
+    const int                 dstHeads,
+    const int                 S,
+    const int                 channels,
+    const int                 keyDim,
+    const int                 K,
+    const float               eps)
+{
+    const int rowIdx = blockIdx.x;                  // (t_global, head)
+    if (rowIdx >= nRow * dstHeads) {
+        return;
     }
-    const float xq = aq / (1.0f + expf(-aq));       // SiLU
-    const float xk = ak / (1.0f + expf(-ak));
-    const float xv = av / (1.0f + expf(-av));
+    const int h       = rowIdx % dstHeads;
+    const int tGlobal = rowIdx / dstHeads;
 
-    smem[s]     = xq * xq;
-    smem[S + s] = xk * xk;
+    extern __shared__ float smem[];                 // [0,S): q sq | [S,2S): k sq
+    __shared__ int ownSeq;
+    __shared__ int ownBase;
+    if (threadIdx.x == 0) {
+        ownSeq  = gdn_owning_seq(tGlobal, seqOff, nSeq, nRow);
+        ownBase = seqOff[ownSeq];
+    }
     __syncthreads();
-    for (int off = S >> 1; off > 0; off >>= 1) {
-        if (s < off) {
-            smem[s]     += smem[s + off];
-            smem[S + s] += smem[S + s + off];
-        }
-        __syncthreads();
-    }
-    const float qScale = 1.0f / fmaxf(sqrtf(smem[0]), eps);
-    const float kScale = 1.0f / fmaxf(sqrtf(smem[S]), eps);
-
-    const size_t dstRow = (size_t)rowIdx * S;
-    qOut[dstRow + s] = xq * qScale;
-    kOut[dstRow + s] = xk * kScale;
-    vOut[dstRow + s] = xv;
+    const GdnDirectWindow win{convState, qkvMixed, ownSeq, tGlobal - ownBase,
+                              ownBase, K - 1, channels};
+    gdn_conv_split_fuse_body(win, kern, qOut, kOut, vOut, smem, rowIdx, h,
+                             srcHeadsKV, S, keyDim, K, eps);
 }
 
 // 5.18.10.3 — batched row split: in[r, 0..wa) -> a[r], in[r, wa..wa+wb) -> b[r]
@@ -268,4 +371,50 @@ void gdn_conv_save_batched(
                                    : seq * (T + K - 1)) * channels;
     convState[((size_t)seq * stateRows + r) * channels + c] =
         convInput[inBase + (size_t)(Tseq + r) * channels + c];
+}
+
+// 5.21.18 — conv-tail SAVE without the packed convInput: slot seq's next tail =
+// rows [Tseq, Tseq + K - 1) of its virtual [state | tokens] block, read from
+// convState (rows < K-1, i.e. Tseq < K-1) or qkvMixed. Reads and writes the
+// SAME convState in place, so each thread owns one channel of one slot and
+// loads its whole new tail into registers before writing any row (no other
+// thread touches that column). Frozen slots keep their tail byte-identical.
+// Pure copies => bit-identical to gdn_conv_save_batched over the packed block.
+// Must run AFTER every reader of the old tail (gdn_conv_split_fuse_direct).
+// Launch: grid = dim3(ceil(channels / LOCAL), nSeq, 1), block = LOCAL.
+#ifndef GDN_CONV_SAVE_DIRECT_MAX_ROWS
+#define GDN_CONV_SAVE_DIRECT_MAX_ROWS 8
+#endif
+extern "C" __global__ __launch_bounds__(SSM_CONV1D_LOCAL)
+void gdn_conv_save_direct(
+    const float* __restrict__ qkvMixed,      // [nRow, channels]
+    float*                    convState,     // [nSeq, K-1, channels] (in place)
+    const int                 channels,
+    const int                 K,             // K-1 <= GDN_CONV_SAVE_DIRECT_MAX_ROWS
+    const unsigned char* __restrict__ activeMask,   // nullptr => all active
+    const int* __restrict__ seqT,            // [nSeq]
+    const int* __restrict__ seqOff)          // [nSeq] compact-token start
+{
+    const int seq = blockIdx.y;
+    if (activeMask != nullptr && activeMask[seq] == 0) {
+        return;                              // frozen: tail stays byte-identical
+    }
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+    const int stateRows = K - 1;
+    const int Tseq      = seqT[seq];
+    const int tokBase   = seqOff[seq];
+    float* const st = convState + (size_t)seq * stateRows * channels;
+    float tail[GDN_CONV_SAVE_DIRECT_MAX_ROWS];
+    for (int r = 0; r < stateRows; ++r) {
+        const int j = Tseq + r;              // row of the virtual block
+        tail[r] = (j < stateRows)
+            ? st[(size_t)j * channels + c]
+            : qkvMixed[(size_t)(tokBase + j - stateRows) * channels + c];
+    }
+    for (int r = 0; r < stateRows; ++r) {
+        st[(size_t)r * channels + c] = tail[r];
+    }
 }

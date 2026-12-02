@@ -295,6 +295,9 @@ struct GpuOps::Impl {
     core::cuda::CudaKernel _gdnRowSplit2Kernel;
     // 5.18.21.6: fused conv1d-silu + post-conv prep (skips the qkvMixed round-trip).
     core::cuda::CudaKernel _gdnConvSplitFuseKernel;
+    // 5.21.18: pack-free fused conv+split / in-place conv-tail save.
+    core::cuda::CudaKernel _gdnConvSplitFuseDirectKernel;
+    core::cuda::CudaKernel _gdnConvSaveDirectKernel;
     core::cuda::CudaModule _gatedDeltaNetArModule;
     core::cuda::CudaKernel _gatedDeltaNetArKernel;
     // P2.b — 2-way row-split smem-staged prefill recurrence (opt-in).
@@ -631,6 +634,9 @@ struct GpuOps::Impl {
           _gdnConvSaveKernel       {_ssmConv1dBatchedModule.getFunction("gdn_conv_save_batched")},
           _gdnRowSplit2Kernel      {_ssmConv1dBatchedModule.getFunction("gdn_row_split2")},
           _gdnConvSplitFuseKernel  {_ssmConv1dBatchedModule.getFunction("gdn_conv_split_fuse")},
+          _gdnConvSplitFuseDirectKernel{
+              _ssmConv1dBatchedModule.getFunction("gdn_conv_split_fuse_direct")},
+          _gdnConvSaveDirectKernel {_ssmConv1dBatchedModule.getFunction("gdn_conv_save_direct")},
           _gatedDeltaNetArModule   {loadCudaModule(ctx, "gated_deltanet_ar")},
           _gatedDeltaNetArKernel   {
               _gatedDeltaNetArModule.getFunction("gated_deltanet_ar")},
@@ -2162,6 +2168,75 @@ void GpuOps::gdnConvSaveBatchedAsync(const float* convInput, float* convState,
     k.setPtr  (7, inOff);
     k.launch(_ctx.stream(),
              groupsForN(total, kElementwiseLocalSize),
+             static_cast<std::uint32_t>(nSeq), 1,
+             kElementwiseLocalSize, 1, 1);
+}
+
+void GpuOps::gdnConvSplitFuseDirectAsync(const float* convState,
+                                         const float* qkvMixed,
+                                         const float* kernel,
+                                         const std::int32_t* seqOff,
+                                         float* qOut, float* kOut, float* vOut,
+                                         std::size_t nRow, std::size_t nSeq,
+                                         std::size_t srcHeadsKV,
+                                         std::size_t dstHeads, std::size_t S,
+                                         std::size_t channels,
+                                         std::size_t keyDim,
+                                         std::size_t kernelSize, float eps) {
+    const std::size_t rows = nRow * dstHeads;
+    if (rows == 0 || S == 0) {
+        return;
+    }
+    // 5.21.18: same grid/block/smem as gdnConvSplitFuseAsync; the window is
+    // read from convState + qkvMixed instead of the packed convInput.
+    auto& k = _pimpl->_gdnConvSplitFuseDirectKernel;
+    k.setPtr  (0, convState);
+    k.setPtr  (1, qkvMixed);
+    k.setPtr  (2, kernel);
+    k.setPtr  (3, seqOff);
+    k.setPtr  (4, qOut);
+    k.setPtr  (5, kOut);
+    k.setPtr  (6, vOut);
+    k.setValue(7,  toInt32(nRow,       "gcsfd nRow"));
+    k.setValue(8,  toInt32(nSeq,       "gcsfd nSeq"));
+    k.setValue(9,  toInt32(srcHeadsKV, "gcsfd srcHeadsKV"));
+    k.setValue(10, toInt32(dstHeads,   "gcsfd dstHeads"));
+    k.setValue(11, toInt32(S,          "gcsfd S"));
+    k.setValue(12, toInt32(channels,   "gcsfd channels"));
+    k.setValue(13, toInt32(keyDim,     "gcsfd keyDim"));
+    k.setValue(14, toInt32(kernelSize, "gcsfd K"));
+    k.setValue(15, eps);
+    k.launch(_ctx.stream(),
+             static_cast<std::uint32_t>(rows), 1, 1,
+             static_cast<std::uint32_t>(S), 1, 1,
+             2 * S * sizeof(float));
+}
+
+void GpuOps::gdnConvSaveDirectAsync(const float* qkvMixed, float* convState,
+                                    std::size_t nSeq, std::size_t channels,
+                                    std::size_t kernelSize,
+                                    const unsigned char* activeMask,
+                                    const std::int32_t* seqT,
+                                    const std::int32_t* seqOff) {
+    // The kernel keeps a slot's new tail in a fixed register array
+    // (GDN_CONV_SAVE_DIRECT_MAX_ROWS = 8 rows, i.e. d_conv <= 9).
+    constexpr std::size_t kMaxTailRows = 8;
+    if (kernelSize < 2 || kernelSize - 1 > kMaxTailRows) {
+        throw std::runtime_error("gdnConvSaveDirectAsync: unsupported d_conv");
+    }
+    if (nSeq == 0 || channels == 0) {
+        return;
+    }
+    auto& k = _pimpl->_gdnConvSaveDirectKernel;
+    k.setPtr  (0, qkvMixed);
+    k.setPtr  (1, convState);
+    k.setValue(2, toInt32(channels,   "gdnConvSaveDirect channels"));
+    k.setValue(3, toInt32(kernelSize, "gdnConvSaveDirect K"));
+    k.setPtr  (4, activeMask);
+    k.setPtr  (5, seqT);
+    k.setPtr  (6, seqOff);
+    k.launch(_ctx.stream(),
+             groupsForN(channels, kElementwiseLocalSize),
              static_cast<std::uint32_t>(nSeq), 1,
              kElementwiseLocalSize, 1, 1);
 }

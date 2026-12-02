@@ -363,6 +363,12 @@ protected:
     // equal to the two-kernel path (same conv math + same warp L2 tree) →
     // opt-in for A/B; MIMIRMIND_GDN_CONV_SPLIT_FUSE=1 enables.
     bool                                _gdnConvSplitFuse{false};
+    // 5.21.18: with the fused conv+split active, read the conv window straight
+    // from convState + qkvMixed (gdn_conv_split_fuse_direct) and save the tail
+    // in place afterwards, dropping the gdn_conv_pack_batched staging copy.
+    // Pure re-addressing = bit-identical -> DEFAULT ON;
+    // MIMIRMIND_GDN_CONV_DIRECT=0 restores the pack path (A/B).
+    bool                                _gdnConvDirect{true};
     // M-Q3N.5: device-side MoE top-K (env MIMIRMIND_MOE_DEVICE_TOPK). When on
     // AND the fully-fused decode path applies, top-K runs on the device and
     // the host moeTopKRoute + host->USM copy are skipped (no per-layer host
@@ -542,6 +548,10 @@ protected:
     //   MIMIRMIND_GDN_CHUNK_MIN_T=<N>  -> chunk when T >= N  (A/B sweep knob)
     //   MIMIRMIND_GDN_CHUNK[=1]        -> chunk for every prefill (T >= 2)
     //   (neither set)                  -> kGdnChunkMinTDefault
+    //
+    // 5.21.17: either flag is dropped back to AR unless the tensor-core chunk
+    // kernels apply (MIMIRMIND_GDN_CHUNK_TC=1 and S==128) or
+    // MIMIRMIND_GDN_CHUNK_SCALAR=1 explicitly opts into the scalar pipeline.
     //
     // The default is "disabled" (SIZE_MAX) until the GB10 crossover A/B fixes
     // the break-even T; prod stays on the AR path meanwhile.

@@ -478,6 +478,41 @@ public:
             "gdnConvSaveBatchedAsync: not supported on this backend");
     }
 
+    /// 5.21.18: gdnConvSplitFuseAsync without the gdnConvPackBatchedAsync
+    /// staging copy — reads the conv window straight from the rolling conv
+    /// tail (convState [nSeq, K-1, channels]) and the compact projection
+    /// output (qkvMixed, token rows at seqOff). Bit-identical q/k/v. The old
+    /// tail must still be in convState: issue gdnConvSaveDirectAsync after.
+    virtual void gdnConvSplitFuseDirectAsync(
+            const float* convState, const float* qkvMixed, const float* kernel,
+            const std::int32_t* seqOff,
+            float* qOut, float* kOut, float* vOut,
+            std::size_t nRow, std::size_t nSeq, std::size_t srcHeadsKV,
+            std::size_t dstHeads, std::size_t S, std::size_t channels,
+            std::size_t keyDim, std::size_t kernelSize, float eps) {
+        (void)convState; (void)qkvMixed; (void)kernel; (void)seqOff;
+        (void)qOut; (void)kOut; (void)vOut; (void)nRow; (void)nSeq;
+        (void)srcHeadsKV; (void)dstHeads; (void)S; (void)channels;
+        (void)keyDim; (void)kernelSize; (void)eps;
+        throw std::runtime_error(
+            "gdnConvSplitFuseDirectAsync: not supported on this backend");
+    }
+
+    /// 5.21.18: in-place conv-tail save without the packed convInput — each
+    /// active slot's next tail = rows [Tslot, Tslot+K-1) of its virtual
+    /// [convState | qkvMixed tokens] block; frozen slots are skipped.
+    /// Bit-identical to gdnConvSaveBatchedAsync over the packed block.
+    virtual void gdnConvSaveDirectAsync(
+            const float* qkvMixed, float* convState,
+            std::size_t nSeq, std::size_t channels, std::size_t kernelSize,
+            const unsigned char* activeMask,   // nullptr => all active
+            const std::int32_t* seqT, const std::int32_t* seqOff) {
+        (void)qkvMixed; (void)convState; (void)nSeq; (void)channels;
+        (void)kernelSize; (void)activeMask; (void)seqT; (void)seqOff;
+        throw std::runtime_error(
+            "gdnConvSaveDirectAsync: not supported on this backend");
+    }
+
     virtual void mropeInPlaceBatchedAsync(
             void* xBase, std::size_t nSeq, std::size_t xSeqStride,
             std::size_t seqLen, std::size_t numHeads, std::size_t headDim,

@@ -235,6 +235,23 @@ public:
                                  const unsigned char* activeMask = nullptr,
                                  const std::int32_t* seqT  = nullptr,
                                  const std::int32_t* inOff = nullptr) override;
+    // 5.21.18: pack-free fused conv+split and in-place conv-tail save.
+    void gdnConvSplitFuseDirectAsync(const float* convState,
+                                     const float* qkvMixed, const float* kernel,
+                                     const std::int32_t* seqOff,
+                                     float* qOut, float* kOut, float* vOut,
+                                     std::size_t nRow, std::size_t nSeq,
+                                     std::size_t srcHeadsKV,
+                                     std::size_t dstHeads, std::size_t S,
+                                     std::size_t channels, std::size_t keyDim,
+                                     std::size_t kernelSize,
+                                     float eps) override;
+    void gdnConvSaveDirectAsync(const float* qkvMixed, float* convState,
+                                std::size_t nSeq, std::size_t channels,
+                                std::size_t kernelSize,
+                                const unsigned char* activeMask,
+                                const std::int32_t* seqT,
+                                const std::int32_t* seqOff) override;
     void gatedDeltaNetRecurrentAsync(const float* q, const float* k,
                                      const float* v, const float* gLog,
                                      const float* beta, float* state,
