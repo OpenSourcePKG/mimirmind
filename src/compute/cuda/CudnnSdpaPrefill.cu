@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -82,24 +83,36 @@ struct CudnnSdpaPrefill::Impl {
         if (handle) cudnnDestroy(handle);
     }
 
-    // One ragged graph per attention shape (nHeads,nKvHeads,headDim); the
-    // variable T_q/T_kv are passed at execute via seq_len tensors, so no
-    // per-length rebuild.
-    static uint64_t key(int nHeads, int nKvHeads, int headDim, int sBucket) {
-        return ((uint64_t)(uint32_t)sBucket << 32) |
+    // One ragged graph per attention shape (nHeads,nKvHeads,headDim) and per
+    // (Q bucket, KV bucket); the actual T_q/T_kv are passed at execute via
+    // seq_len tensors, so lengths inside a bucket pair share a graph.
+    static int log2i(int v) {
+        int l = 0;
+        while ((1 << l) < v) ++l;
+        return l;
+    }
+    static uint64_t key(int nHeads, int nKvHeads, int headDim, int sQ, int sKv) {
+        return ((uint64_t)(uint32_t)log2i(sQ)  << 40) |
+               ((uint64_t)(uint32_t)log2i(sKv) << 32) |
                ((uint64_t)(uint32_t)nHeads  << 20) |
                ((uint64_t)(uint32_t)nKvHeads << 12) |
                 (uint64_t)(uint32_t)headDim;
     }
 
-    // Round T_kv up to a power-of-2 bucket in [1024, kSmax]. A graph built for a
+    // Round a length up to a power-of-2 bucket in [lo, smax]. A graph built for a
     // tight bucket picks a far better plan than the fixed-8192 one (~5-15x on the
     // attention term, measured), while keeping the cache to a handful of graphs.
-    static int bucketS(int Tkv, int smax) {
-        int s = 1024;
-        while (s < Tkv && s < smax) s <<= 1;
+    static int bucketS(int T, int smax, int lo) {
+        int s = lo;
+        while (s < T && s < smax) s <<= 1;
         return s;
     }
+    // KV bucket floor (unchanged) and Q bucket floor. 5.21.22: Q gets its OWN
+    // bucket. With one shared S the graph padded Q to the KV bucket, and cuDNN
+    // paid for the padded query rows: a 7-token chunk at position 16k cost as
+    // much as a 32768 x 32768 attention (~1.9 s on GB10, ~7 s of a 16k TTFT).
+    static constexpr int kKvBucketMin = 1024;
+    static constexpr int kQBucketMin  = 128;
 
     template <typename T>
     static bool grow(T*& ptr, std::size_t& cap, std::size_t need) {
@@ -112,8 +125,8 @@ struct CudnnSdpaPrefill::Impl {
     }
 
     CachedGraph* getOrBuild(int nHeads, int nKvHeads, int headDim, float scale,
-                            int sBucket) {
-        uint64_t k = key(nHeads, nKvHeads, headDim, sBucket);
+                            int sQ, int sKv) {
+        uint64_t k = key(nHeads, nKvHeads, headDim, sQ, sKv);
         auto it = cache.find(k);
         if (it != cache.end()) return &it->second;
 
@@ -123,22 +136,22 @@ struct CudnnSdpaPrefill::Impl {
         g.set_io_data_type(fe::DataType_t::BFLOAT16)
          .set_intermediate_data_type(fe::DataType_t::FLOAT)
          .set_compute_data_type(fe::DataType_t::FLOAT);
-        const int64_t b = 1, S = sBucket;
+        const int64_t b = 1, SQ = sQ, SKV = sKv;
         const int64_t D = headDim;
-        // ONE ragged graph built for the max seqlen S. Actual per-call T_q/T_kv
+        // ONE ragged graph per (Q bucket, KV bucket). Actual per-call T_q/T_kv
         // come via seq_len tensors + padding mask, so there is no per-length
         // rebuild. POSITION-major physical layout ([pos,head,dim]): head
         // stride = D, seq stride = heads*D. Only rows [0,T_q)/[0,T_kv) hold
         // valid data; the padding mask + bottom-right causal exclude the rest.
         cg.Q = g.tensor(fe::graph::Tensor_attributes().set_name("Q")
-                    .set_dim({b, nHeads, S, D})
-                    .set_stride({(int64_t)nHeads*S*D, D, (int64_t)nHeads*D, 1}));
+                    .set_dim({b, nHeads, SQ, D})
+                    .set_stride({(int64_t)nHeads*SQ*D, D, (int64_t)nHeads*D, 1}));
         cg.K = g.tensor(fe::graph::Tensor_attributes().set_name("K")
-                    .set_dim({b, nKvHeads, S, D})
-                    .set_stride({(int64_t)nKvHeads*S*D, D, (int64_t)nKvHeads*D, 1}));
+                    .set_dim({b, nKvHeads, SKV, D})
+                    .set_stride({(int64_t)nKvHeads*SKV*D, D, (int64_t)nKvHeads*D, 1}));
         cg.V = g.tensor(fe::graph::Tensor_attributes().set_name("V")
-                    .set_dim({b, nKvHeads, S, D})
-                    .set_stride({(int64_t)nKvHeads*S*D, D, (int64_t)nKvHeads*D, 1}));
+                    .set_dim({b, nKvHeads, SKV, D})
+                    .set_stride({(int64_t)nKvHeads*SKV*D, D, (int64_t)nKvHeads*D, 1}));
         cg.seqQ = g.tensor(fe::graph::Tensor_attributes().set_name("seq_q")
                     .set_dim({b,1,1,1}).set_stride({1,1,1,1})
                     .set_data_type(fe::DataType_t::INT32));
@@ -155,8 +168,8 @@ struct CudnnSdpaPrefill::Impl {
                         .set_attn_scale(scale);
         auto outs = g.sdpa(cg.Q, cg.K, cg.V, attrs);
         cg.O = outs[0];
-        cg.O->set_output(true).set_dim({b, nHeads, S, D})
-             .set_stride({(int64_t)nHeads*S*D, D, (int64_t)nHeads*D, 1});
+        cg.O->set_output(true).set_dim({b, nHeads, SQ, D})
+             .set_stride({(int64_t)nHeads*SQ*D, D, (int64_t)nHeads*D, 1});
 
         if (g.validate().is_bad())               return nullptr;
         if (g.build_operation_graph(handle).is_bad()) return nullptr;
@@ -211,8 +224,9 @@ bool CudnnSdpaPrefill::runF32Causal(void* stream,
     // a 1-thread kernel — no host buffer, no per-call stream sync.
     setSeqLens<<<1, 1, 0, s>>>(I.dSeqQ, I.dSeqKV, T_q, T_kv);
 
-    CachedGraph* cg = I.getOrBuild(nHeads, nKvHeads, headDim, scale,
-                                   Impl::bucketS(T_kv, I.smax));
+    const int sKv = Impl::bucketS(T_kv, I.smax, Impl::kKvBucketMin);
+    const int sQ  = std::min(Impl::bucketS(T_q, I.smax, Impl::kQBucketMin), sKv);
+    CachedGraph* cg = I.getOrBuild(nHeads, nKvHeads, headDim, scale, sQ, sKv);
     if (!cg) return false;
     if (cg->workspaceBytes > 0 &&
         !Impl::grow(reinterpret_cast<char*&>(I.dWs), I.wsCap, (std::size_t)cg->workspaceBytes))
