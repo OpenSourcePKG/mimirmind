@@ -662,8 +662,9 @@ void GpuOps::rmsNormQkvAsync(float* qBuf, const float* qWeight,
     k.setValue(13, kvDimI);
 
     // Total workgroups = qRows + 2*kvRows. Q rows first, then K, then V.
-    const std::uint32_t totalRows =
-        static_cast<std::uint32_t>(qRows + 2 * kvRows);
+    // vBase == nullptr: no V norm (see ComputeOps::rmsNormQkvAsync).
+    const std::uint32_t totalRows = static_cast<std::uint32_t>(
+        qRows + (vBase != nullptr ? 2 : 1) * kvRows);
     k.launch(_ctx.stream(),
              totalRows, 1, 1,
              kRmsnormLocalSize, 1, 1);

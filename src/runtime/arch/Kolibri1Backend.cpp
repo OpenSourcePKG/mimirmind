@@ -122,12 +122,14 @@ void Kolibri1Backend::runBlock(std::size_t   blockIdx,
     applyLowRank(L, "attn_k.weight", normBuf, T, kSlot, scratch);
     applyLowRank(L, "attn_v.weight", normBuf, T, vSlot, scratch);
 
-    // Per-head QK-RMSNorm (V passes through un-normed), writing the normed
-    // K/V back into the cache at row curLen. Q normed in place in qBuf.
+    // Per-head QK-RMSNorm, writing the normed K back into the cache at row
+    // curLen; Q normed in place in qBuf. V has no norm in Kolibri-1 (the
+    // reference kolibri1.py has only q_norm/k_norm), so vBase is nullptr and
+    // the fused op leaves the V rows as projected.
     _ops.rmsNormQkvAsync(qBuf, static_cast<const float*>(qNorm.usmPtr),
                          const_cast<void*>(cache.baseK(L)),
                          static_cast<const float*>(kNorm.usmPtr),
-                         const_cast<void*>(cache.baseV(L)),
+                         /*vBase=*/nullptr,
                          T * nHeads, T * nKvHeads, headDim, eps,
                          /*writeOffset=*/curLen, kvDim,
                          KvDtype::F32, /*useStagingSlot=*/false);
@@ -272,12 +274,12 @@ void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
         applyLowRank(L, "attn_k.weight", xRow, 1, kSlot, scratch);
         applyLowRank(L, "attn_v.weight", xRow, 1, vSlot, scratch);
         // Per-head QK-RMSNorm (Q in qRow, K written back into the cache at
-        // curLen; V passes through), the same fused op the single-session path
-        // uses.
+        // curLen; no V norm, as in runBlock), the same fused op the
+        // single-session path uses.
         _ops.rmsNormQkvAsync(qRow, static_cast<const float*>(qNorm.usmPtr),
                              const_cast<void*>(cache.baseK(L)),
                              static_cast<const float*>(kNorm.usmPtr),
-                             const_cast<void*>(cache.baseV(L)),
+                             /*vBase=*/nullptr,
                              nHeads, nKvHeads, headDim, eps,
                              /*writeOffset=*/curLen, kvDim,
                              KvDtype::F32, /*useStagingSlot=*/false);

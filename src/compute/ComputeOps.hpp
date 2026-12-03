@@ -119,6 +119,10 @@ public:
                                       float        eps,
                                       float*       y) = 0;
 
+    /// Per-head RMSNorm of Q (in place) and of the K/V rows written at cache
+    /// row `writeOffset`: K with `kWeight`, V without a learned weight
+    /// (Gemma-4 semantics). Pass `vBase == nullptr` for models whose
+    /// attention has no V norm (Kolibri-1): V is then left untouched.
     virtual void rmsNormQkvAsync(float*           qBuf,   const float* qWeight,
                                  void*            kBase,  const float* kWeight,
                                  void*            vBase,

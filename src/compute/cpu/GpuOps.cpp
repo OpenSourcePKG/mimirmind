@@ -165,7 +165,10 @@ void GpuOps::rmsNormQkvAsync(float*           qBuf,   const float* qWeight,
     }
 
     // V: rmsNorm without a learned weight (Gemma-4 semantics), same
-    // physical layout as K in the cache.
+    // physical layout as K in the cache. vBase == nullptr: no V norm.
+    if (vBase == nullptr) {
+        return;
+    }
     float* V = static_cast<float*>(vBase);
     for (std::size_t r = 0; r < kvRows; ++r) {
         const std::size_t t = r / nKvHeads;
