@@ -111,6 +111,7 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
         _prefillInterleave = false;
     }
     _interleaveTokens = _prefillChunk;
+    _prefillTrace = std::getenv("MIMIRMIND_PREFILL_TRACE") != nullptr;
     if (const char* it = std::getenv("MIMIRMIND_PREFILL_INTERLEAVE_TOKENS")) {
         const long v = std::strtol(it, nullptr, 10);
         if (v > 0) _interleaveTokens = static_cast<std::size_t>(v);
@@ -200,6 +201,13 @@ ContinuousBatcher::~ContinuousBatcher() {
         _worker.join();
     }
 }
+
+namespace {
+double msSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0).count();
+}
+} // namespace
 
 bool ContinuousBatcher::isStop(std::int32_t tok, const Slot& s) const {
     return std::find(s.stopIds.begin(), s.stopIds.end(), tok) != s.stopIds.end();
@@ -682,8 +690,13 @@ void ContinuousBatcher::prefillSlotAdmitted(std::size_t slot) {
             const std::size_t t    = std::min(C, L - p);
             const bool        last = (p + t == L);
             const std::span<const std::int32_t> chunk{prompt.data() + p, t};
+            const auto tc0 = std::chrono::steady_clock::now();
             const std::int32_t tk = _engine.prefillSlot(
                 slot, chunk, p, last, last ? &firstLp : nullptr);
+            if (_prefillTrace) {
+                MM_LOG_INFO("serving", "prefill-trace eager slot={} pos={} T={} ms={:.1f}",
+                            slot, p, t, msSince(tc0));
+            }
             if (last) {
                 firstTok = tk;
             }
@@ -855,14 +868,27 @@ std::size_t ContinuousBatcher::advanceSlotPrefill(std::size_t slot, std::size_t 
             // Chunk ends at the next C-aligned boundary (or the prompt end), so
             // checkpoints match the one-shot path even after the decode step has
             // fed single prompt tokens in between.
-            const std::size_t t    = std::min({budget - used, C - (p % C), L - p});
+            // Never spend a budget REMAINDER on a sliver chunk: a long-context
+            // prefill forward costs nearly as much for T=1..8 as for T=2048
+            // (GB10 trace: 0.17-2.1 s per sliver, +7 s TTFT on 16k). Only the
+            // first chunk of a call may be clipped to the budget (budget < C).
+            const std::size_t full = std::min(C - (p % C), L - p);
+            if (used > 0 && full > budget - used) {
+                break;
+            }
+            const std::size_t t    = std::min(full, budget - used);
             const bool        last = (p + t == L);
             if (last) {
                 resetSlotSampling(slot);   // no-op unless a discarded draw happened
             }
             const std::span<const std::int32_t> chunk{prompt.data() + p, t};
+            const auto tc0 = std::chrono::steady_clock::now();
             const std::int32_t tk = _engine.prefillSlot(
                 slot, chunk, p, last, last ? &firstLp : nullptr);
+            if (_prefillTrace) {
+                MM_LOG_INFO("serving", "prefill-trace interleave slot={} pos={} T={} ms={:.1f}",
+                            slot, p, t, msSince(tc0));
+            }
             if (last) {
                 firstTok = tk;
             }
@@ -978,10 +1004,15 @@ void ContinuousBatcher::runPendingPrefills() {
             std::span<const std::size_t>{batched.data() + r0, r1 - r0});
         r0 = r1;
     }
+    // A remainder below a quarter chunk is not worth a forward (see the sliver
+    // note in advanceSlotPrefill) once this iteration has already done work.
+    const std::size_t minSlice = std::max<std::size_t>(1, _prefillChunk / 4);
+    bool didWork = !batched.empty();
     for (std::size_t slot : chunked) {
-        if (budget == 0) {
+        if (budget == 0 || (capped && didWork && budget < minSlice)) {
             break;
         }
+        didWork = true;
         const std::size_t used = advanceSlotPrefill(slot, budget);
         if (capped) {
             budget -= std::min(used, budget);
@@ -1508,8 +1539,19 @@ void ContinuousBatcher::workerLoop() {
 
         toks.assign(nActive, 0);
         std::vector<TokenLogprobs> lps(nActive);   // 8.19.14 (opt-in per slot)
+        const auto td0 = std::chrono::steady_clock::now();
         try {
             _engine.stepServing(steps, toks, &lps);
+            if (_prefillTrace) {
+                std::size_t nFeed = 0;
+                for (const Step& st : steps) {
+                    if (_slots[st.slot].occupied && _slots[st.slot].pendingPrefill) ++nFeed;
+                }
+                if (nFeed > 0 || msSince(td0) > 200.0) {
+                    MM_LOG_INFO("serving", "prefill-trace decode nSeq={} feeders={} ms={:.1f}",
+                                nActive, nFeed, msSince(td0));
+                }
+            }
         } catch (const std::exception& ex) {
             // A forward failure poisons the whole batch — fail every active
             // request rather than silently losing tokens.

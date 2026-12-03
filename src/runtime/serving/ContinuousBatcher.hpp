@@ -472,6 +472,9 @@ private:
     // decode rows folded into the prefill forward instead (roadmap 5.21.21).
     bool             _prefillInterleave{false};
     std::size_t      _interleaveTokens{0};
+    // MIMIRMIND_PREFILL_TRACE — log per-chunk prefill and per-step decode wall
+    // times (diagnostics for the interleave TTFT overhead; off by default).
+    bool             _prefillTrace{false};
     // Per-mixed-forward token budget (InferenceEngine::servingPrefillMaxRows()).
     std::size_t      _prefillMaxRows{0};
     // 5.21-III TRUE MIXED STEP — fold each slot's prefill chunk OR decode token
