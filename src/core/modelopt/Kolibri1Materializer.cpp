@@ -139,6 +139,35 @@ void addDirect(std::vector<MaterializationStep>& steps,
     steps.push_back(std::move(step));
 }
 
+/// The lm_head kept BF16 verbatim (Bf16Copy, no widen). It is BF16 in the
+/// checkpoint (`modules_to_not_convert`); widening it to F32 doubled the bytes
+/// the decode GEMV reads per token (1.31 GB -> 0.66 GB) without adding any
+/// information. The GEMM still accumulates in F32, as the reference does.
+/// Byte layout HF [out,in] row-major == GGUF [in,out] ne-order.
+void addBf16Matmul(std::vector<MaterializationStep>& steps,
+                   const st::SafetensorsModel& model, const std::string& ggufName,
+                   const std::string& hfWeightName) {
+    const st::SafetensorsTensor& w = require(model, hfWeightName);
+    if (w.shape.size() != 2 || w.dtype != st::SafetensorsDtype::BF16) {
+        fail("'" + hfWeightName + "' is not a 2-D BF16 tensor");
+    }
+    MaterializationSource src;
+    src.hfWeightName  = hfWeightName;
+    src.kind          = SourceKind::Bf16Copy;
+    src.rows          = w.shape[0];   // out
+    src.in            = w.shape[1];   // in
+    src.dstElemOffset = 0;
+    src.srcElemOffset = 0;
+
+    MaterializationStep step;
+    step.ggufName   = ggufName;
+    step.ggufDims   = {w.shape[1], w.shape[0]};
+    step.totalElems = w.shape[0] * w.shape[1];
+    step.outF32     = false;
+    step.sources.push_back(std::move(src));
+    steps.push_back(std::move(step));
+}
+
 /// Append a StackExperts step (N per-expert HF sources -> one GGUF 3-D tensor
 /// [in, out, n_expert] in ne-order). All experts share one dtype/shape.
 void addStacked(std::vector<MaterializationStep>& steps,
@@ -181,7 +210,7 @@ planKolibri1Materialization(const st::SafetensorsModel& model,
     // --- model-level ------------------------------------------------------
     addDirect(steps, model, "token_embd.weight",  "model.embed_tokens.weight");
     addDirect(steps, model, "output_norm.weight", "model.norm.weight");
-    addDirect(steps, model, "output.weight",      "lm_head.weight");
+    addBf16Matmul(steps, model, "output.weight", "lm_head.weight");
 
     // --- per layer --------------------------------------------------------
     for (int L = 0; L < arch.numLayers; ++L) {

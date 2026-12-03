@@ -79,6 +79,10 @@ struct ArchCapabilities {
     /// (mixed-quant QKV that FusedQkvWeights refuses to fuse) reports false so
     /// InferenceEngine keeps decode in immediate mode.
     bool decodeQkvClrSafe = true;
+    /// The lm_head keeps F32 activations against its BF16 weight: the decode
+    /// paths run it under ScopedExactBf16, so the FP8 / cuBLAS-BF16 opt-ins
+    /// cannot round it (Kolibri-1; the reference computes the head in f32).
+    bool lmHeadExact = false;
 };
 
 /**

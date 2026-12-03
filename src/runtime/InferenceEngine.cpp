@@ -1876,11 +1876,15 @@ InferenceEngine::sampleNext(const float*                   hidden,
         lmInput = normScratch;
     }
 
-    _gmm->matmul(
-        lmHead.type, lmHead.usmPtr,
-        vocab_lm, _config.embeddingLength,
-        lmInput, 1,
-        logits, matmulScratch);
+    {
+        const compute::ScopedExactBf16 exactHead{
+            *_gmm, _backend != nullptr && _backend->capabilities().lmHeadExact};
+        _gmm->matmul(
+            lmHead.type, lmHead.usmPtr,
+            vocab_lm, _config.embeddingLength,
+            lmInput, 1,
+            logits, matmulScratch);
+    }
 
     // Bring logits over to a plain host buffer before the sampler's
     // argmax / top-p scan touches them. On L0 iGPU / USM this is a

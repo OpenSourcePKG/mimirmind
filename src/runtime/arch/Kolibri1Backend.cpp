@@ -572,6 +572,7 @@ ArchCapabilities Kolibri1Backend::computeCapabilities() const {
     // conservative pure-attention defaults.
     ArchCapabilities caps{};
     caps.supportsBatchedDecode = true;
+    caps.lmHeadExact           = true;   // BF16 lm_head (checkpoint dtype), F32 activations
     return caps;
 }
 

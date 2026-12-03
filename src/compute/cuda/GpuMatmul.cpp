@@ -1377,16 +1377,18 @@ void GpuMatmul::matmulBf16Async(const void* W, std::size_t N, std::size_t K,
         // validated for the single-token GEMV, but a large prefill activation
         // (M>1) can hold outliers that make the amax/448 scale crush precision,
         // so prefill stays on the higher-fidelity BF16 path below.
-        if (_useCublasFp8 && M == 1 && cublasFp8Matmul(W, N, K, X, M, Y)) {
+        if (_lossyBf16Allowed && _useCublasFp8 && M == 1 &&
+            cublasFp8Matmul(W, N, K, X, M, Y)) {
             return;
         }
         // Batched prefill (M>1) on FP8 tensor cores — opt-in, takes precedence
         // over the BF16 path. Dense prefill projections read RMSNorm outputs, so
         // the per-tensor activation scale stays well-conditioned.
-        if (_useCublasFp8Prefill && M > 1 && cublasFp8Matmul(W, N, K, X, M, Y)) {
+        if (_lossyBf16Allowed && _useCublasFp8Prefill && M > 1 &&
+            cublasFp8Matmul(W, N, K, X, M, Y)) {
             return;
         }
-        if (_useCublas && cublasBf16Matmul(W, N, K, X, M, Y)) {
+        if (_lossyBf16Allowed && _useCublas && cublasBf16Matmul(W, N, K, X, M, Y)) {
             return;
         }
 

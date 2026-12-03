@@ -250,6 +250,8 @@ public:
     [[nodiscard]] bool cublasFp8PrefillEnvOverridden() const noexcept override {
         return _cublasFp8PrefillEnvSet;
     }
+    [[nodiscard]] bool lossyBf16Allowed() const noexcept override { return _lossyBf16Allowed; }
+    void setLossyBf16Allowed(bool allowed) noexcept override { _lossyBf16Allowed = allowed; }
     void setMmq(bool on) noexcept override { _mmqEnabled = on; }
     void setMmqTc(bool on) noexcept override { _mmqTc = on; }
     [[nodiscard]] bool mmqEnvOverridden() const noexcept override {
@@ -399,6 +401,9 @@ private:
     // whose bounded magnitude keeps the per-tensor E4M3 activation scale from
     // crushing precision — so the M==1-only gate can be lifted for these.
     bool                           _useCublasFp8Prefill{false};
+    // Cleared by ScopedExactBf16 around calls that must keep F32 activations;
+    // gates the cuBLASLt FP8 and BF16 branches of matmulBf16Async.
+    bool                           _lossyBf16Allowed{true};
     // Whether the ctor read an explicit MIMIRMIND_{F32_TC,CUBLAS_FP8}_PREFILL
     // env var. If so, the Layer-2 per-HW profile must not override it (env is
     // the debug override and wins). See setF32TcPrefill / setCublasFp8Prefill.

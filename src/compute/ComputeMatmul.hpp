@@ -285,6 +285,17 @@ public:
     }
     virtual void setMmq(bool /*on*/) noexcept {}
     virtual void setMmqTc(bool /*on*/) noexcept {}
+
+    /// Lossy BF16-GEMM control. A backend may run BF16 weights through
+    /// paths that round the F32 activations (cuBLASLt FP8 with a per-tensor
+    /// E4M3 weight copy, or cuBLASLt BF16 with BF16 activations; env/profile
+    /// opt-ins). Callers whose output must keep F32 activations against the
+    /// BF16 weight (Kolibri-1's lm_head: the reference computes it in f32)
+    /// wrap the call in `ScopedExactBf16`; the hand kernels then run (F32
+    /// GEMV at M=1, TF32 tensor cores at M>1). Default: no such path exists,
+    /// so the getter is false and the setter is a no-op. Not thread-safe.
+    [[nodiscard]] virtual bool lossyBf16Allowed() const noexcept { return false; }
+    virtual void setLossyBf16Allowed(bool /*allowed*/) noexcept {}
     [[nodiscard]] virtual bool mmqEnvOverridden() const noexcept {
         return false;
     }
@@ -319,6 +330,31 @@ public:
     ScopedExactF32& operator=(const ScopedExactF32&) = delete;
     ScopedExactF32(ScopedExactF32&&)                 = delete;
     ScopedExactF32& operator=(ScopedExactF32&&)      = delete;
+
+private:
+    ComputeMatmul& _mm;
+    bool           _prev;
+};
+
+/**
+ * RAII: keeps BF16 GEMMs off the activation-rounding fast paths (FP8 and
+ * cuBLAS BF16) for the scope's lifetime when `active`, restoring the prior
+ * setting on exit. A no-op on backends without such paths.
+ */
+class ScopedExactBf16 {
+public:
+    explicit ScopedExactBf16(ComputeMatmul& mm, bool active = true) noexcept
+        : _mm{mm}, _prev{mm.lossyBf16Allowed()} {
+        if (active) {
+            _mm.setLossyBf16Allowed(false);
+        }
+    }
+    ~ScopedExactBf16() { _mm.setLossyBf16Allowed(_prev); }
+
+    ScopedExactBf16(const ScopedExactBf16&)            = delete;
+    ScopedExactBf16& operator=(const ScopedExactBf16&) = delete;
+    ScopedExactBf16(ScopedExactBf16&&)                 = delete;
+    ScopedExactBf16& operator=(ScopedExactBf16&&)      = delete;
 
 private:
     ComputeMatmul& _mm;
