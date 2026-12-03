@@ -3,6 +3,78 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-02 — GDN serving-prefill audit (5.21.15) — MEASUREMENT ONLY, no deploy
+
+**Model:** qwen3.6 (NOT prod since kolibri1 became primary; qwen config
+`config.serve.qwen.bak.json` + `prod_qwen.env`, MAXBATCH 16). Prod binary `c64acef4`
+unchanged, prod restored after both windows (kolibri1 healthy).
+**Tool:** `mimirmind gdnbench` extended (per-stage CUDA-event timings, numerics vs AR/CPU,
+T x nSeq x C sweep) + HTTP pure-prefill load with unique nonces (no prefix reuse).
+
+**Engine A/B, completion time of max_tokens=1 requests (s):**
+
+| run | 4.9k c1 | 9.7k c1 | 2.4k c16 mean / wall |
+|---|---|---|---|
+| prod-equivalent (chunk-TC, PREFILL_CHUNK 512) | 2.86 | 7.41 | 10.8 / 20.2 |
+| scalar chunk (`GDN_CHUNK_TC=0`) | 5.31 | 12.33 | 21.5 / 40.3 |
+| AR recurrence (`GDN_CHUNK_MIN_T=1e6`) | 3.56 | 8.64 | 13.0 / 24.4 |
+| chunk-TC + `PREFILL_CHUNK=1024` | 2.18 | 5.55 | 6.9 / 13.0 |
+| chunk-TC + `PREFILL_CHUNK=2048` | **1.72** | **4.38** | 7.6 / **12.9** |
+| chunk-TC + `PREFILL_CHUNK=4096` | 1.98 | 4.54 | 8.2-9.1 / 12.5-13.7 |
+| AR + `PREFILL_CHUNK=2048` | 2.27 | 5.51 | 9.0 / 15.5 |
+
+- qwen3.6 has NO `MIMIRMIND_PREFILL_CHUNK` overlay -> 512 default; 2048 = -40% single-user
+  TTFT, -36% conc16 wall. Biggest lever found (MoE weight reads + paged re-gathers amortise).
+- TC chunk vs AR: -20% (chunk 512) / -24% (chunk 2048) TTFT. Scalar chunk = 1.5-1.9x WORSE
+  than AR: `GDN_CHUNK=1` without `GDN_CHUNK_TC=1` is a footgun.
+- **gdbprofile anomaly resolved:** `config.gdbprofile.json` + prod env == prod (2.89 vs 2.86 s,
+  identical section split). The 09-20 `gdn.k2=52%` reproduces exactly (50.5%) with
+  `GDN_CHUNK_TC=0` — that run lacked the TC env, the config file is innocent.
+- Section split @ chunk 2048 (DECODE_PROFILE): GDN = 43% of prefill (proj 13.1, k2 10.7,
+  tail 8.3, split 4.8, conv-pack 3.6, k1 2.6, k0 0.1, gate 0.1); @ chunk 512 GDN = 33%.
+
+**gdnbench (TC, per GDN layer, T=2048 nSeq=1):** pack 0.81 + conv/split-fused 1.07 + k0 0.03
++ k1 0.59 + k2 2.34 = pipe 4.84 ms vs AR 11.08 (chunk-sum 3.75x). Pre-stages (pack+fuse) now
+cost ~2/3 of k0+k1+k2. k2 TC 3.5-4.2 TFLOP/s (~1.5% bf16 peak), grid G=min(96,nSeq*32): 0.67
+waves at nSeq=1, 1.33 at nSeq=2; ncu: 16.7% theoretical occupancy (128 regs x 256 thr,
+64 KiB dyn smem state), 16 B spills. Numerics: TC out/state rel 3.5e-3..7.8e-3 vs AR
+(bf16 operands, accepted by the 5.21.9 needle gate); scalar 4e-7..1.8e-6; GPU AR vs CPU ref
+< 1e-6; fused vs unfused conv bit-identical. C=128 not implemented (scalar MAX_C=64, TC C==64).
+
+Full report: Synaipse `research/2026-12-02-gdn-prefill-audit`. Raw logs on the box:
+`/opt/mimirmind/backup-gdnaudit/`.
+
+## 2026-11-24 — Kolibri-1 prefill: grouped FP4-TC expert GEMM (5.34.33 C1) — DEPLOYED, TTFT -75..80%
+
+**Model:** Kolibri-1 (prod chat primary). **Binary:** `33aa1b3c` (perf-src tree:
+working tree incl. uncommitted Kolibri A1–B1 + C1), PTX dir replaced from the
+same build. Config unchanged (`880b7611`). Rollback:
+`build-cudnn/mimirmind.prodbak_53433` (= `5ba74725`) + `build-cudnn/ptx.prodbak_53433`.
+
+**Change:** prefill chunks with T >= 16 run the routed experts through the
+CUTLASS grouped NVFP4 GEMM (`MoeGroupedTcRunner`, shared with qwen3.6) — each
+routed expert read once per chunk instead of 6 experts per token (fused-K).
+W4A4 (activations act-quantised to NVFP4). `MIMIRMIND_KOLIBRI_MOE_GROUPED_MIN_T=0`
+switches it off.
+
+**Measured (bench536.py, unique-prefix RAG prompt 1962 tok, 256 out, kolibri1-only):**
+
+| | before | C1 (T>=16) |
+|---|---|---|
+| TTFT p50 c1 | 14.8 s | 3.0 s |
+| TTFT p50 c8 | 75 s | 16 s |
+| TTFT p50 c32 | 259 s | 54 s |
+| RAG agg tok/s c32 | 13.3 | 43.4 |
+| decode c1 / c8 | 34 / 59 tok/s | unchanged |
+
+Live prod (multi-model) RAG c1 after deploy: TTFT 15.2 s -> 4.0 s. Pegenaut
+check 108/122 (prod before: 98/110; run-to-run noise ~±5 checks, only diff
+ragEN_temp which also flips without C1). Oracle layer parity not measured
+(parity smoke OOM rc=137 for old and new binary alike).
+
+**Rejected:** C2 (skip per-block prefill drain on CUDA) — no speed gain and 18
+Pegenaut regressions on the fused-K path; reverted.
+
 ## 2026-11-15 — Layer-2 profile silently dropped 2026-11-08..15 (fingerprint drift) — FIXED (5.19.1)
 
 **Model:** Kolibri-1 (prod chat primary). **Binary:** `fb75762d` (= `0c83f029` +
@@ -672,3 +744,55 @@ embed + rerank OK, 0 illegal access, 0 NaN log lines, MemAvailable 64.7 GiB.
 Greedy probe 9/10 identical to the pre-deploy run; the one differing answer
 (transformer explanation) is word-for-word the 7.2.4 / 7.2.5 reference, i.e. the
 long-running pre-deploy prod was the outlier (near-tie token), not the new binary.
+
+## 2026-11-30 — 5.28.8 cross-slot prefix pin release + byte budget on GB10 prod
+
+**Binary:** prod 33aa1b3c -> 6d57862b, built in the 5.34.33 tree (`perf-src`) plus
+the 5.28.8 changes (commit 97d58c8 + the uncommitted ServingSession wiring); no
+kernel or PTX changes. **Config:** unchanged (880b7611). Rollback:
+`build-cudnn/mimirmind.prodbak_5288`.
+
+**Why:** only `retireSlot` released a slot's cross-slot store pin; failure, cancel,
+stop and shutdown paths did not, so such entries could never be evicted. The store
+is also capped by bytes now (`MIMIRMIND_GDN_XSLOT_MAX_MIB`, default 16384).
+Dormant on current prod: only GDN-hybrid models use the store, and prod serves
+kolibri1 (no recurrent layers) — no "cross-slot ... ENABLED" log line, as expected.
+
+**Live verify:** health 200 (4 models), restarts 0, greedy probe identical 10/10
+pre vs post, conc1 33.8 -> 33.5, conc8 64.5 -> 64.1 tok/s (noise), embed + rerank OK,
+kolibri1 socket up, 0 illegal access, 0 NaN, MemAvailable ~64 GiB.
+
+## 2026-12-01 — kolibri1 serving capacity: 16 slots x 16384 context (5.34.34)
+
+**Binary:** unchanged (6d57862b). **Config:** `runtime.maxContextTokens` 32768 -> 16384
+(cfg 880b7611 -> 872ff204); env `MIMIRMIND_SERVING_MAXBATCH` 32 -> 16
+(`prod_kolibri_cap16.env`, container recreated). Rollback: `backup-cap16/config.serve.json.pre_cap16`
++ `prod_kolibri_cap32.env`.
+
+**Why:** kolibri1 serves from the per-slot F32 KV slab (200 KiB/token). 32 x 32768 reserved
+205 GiB of lazily-backed managed memory on a box with ~60 GiB free after boot — OOM once enough
+slots fill long contexts. 16 x 16384 = 50 GiB (+3 GiB single-session) fits.
+
+**Live verify:** probe identical 10/10; conc1 33.7 -> 33.3, conc8 66.5 -> 64.5 tok/s (noise);
+conc16 112.4 agg, errs 0; conc32 ok 32/32, errs 0 (16 queue); 11485-token prompt OK, TTFT 24.9 s;
+prompts over 16384 tokens -> HTTP 400 "prompt too long"; embed + rerank OK; 0 illegal / OOM / NaN;
+allocator `unknown` 225 GB -> 61 GB.
+
+## 2026-12-01 — allocator category tags for KV / scratch / slab session (5.34.35 stage 1)
+
+**Binary:** prod 6d57862b -> 534c0a31 (perf-src tree + commit 0e0f15f); telemetry only, no kernel
+changes. **Config:** unchanged (872ff204, 16 x 16384). Rollback: `build-cudnn/mimirmind.prodbak_tags`.
+
+**Live verify:** probe identical 10/10; conc1 33.8 -> 33.3, conc8 66.6 -> 64.6 tok/s (noise);
+embed + rerank OK; 0 illegal / NaN. `/v1/system/memory`: kv_cache 0 -> 57.0 GB, scratch 0.14 GB,
+session 0.27 GB, unknown 61 -> 2.9 GB.
+
+## 2026-12-01 01:34 — 5.34.35 stage 2: KV-token budget admission (commit 5740a86) — GB10 prod
+
+- Binary c64acef4 (perf-src), rollback `build-cudnn/mimirmind.prodbak_kvbudget` (= 534c0a31) +
+  `backup-kvbudget/win/config.serve.json.pre_kvbudget` (16k ctx). kolibri1: 16 slots x **32768** ctx
+  (cfg 92903cd9), automatic budget 56929 MiB = 291480 tokens (200 KiB/token).
+- Tight test (budget forced to 12 GiB): 6x16k → 2 requests queued ("request waits"), idle slot released
+  (16362 tokens), 3x24k all served; 0 illegal / OOM / NaN.
+- Prod: probe 10/10 identical; conc1 32.4 / conc8 63.9 / conc16 116.1 / conc32 119.8 agg tok/s
+  (before: 33.3 / 64.6 / —) → no regression. 1x24k needle correct.

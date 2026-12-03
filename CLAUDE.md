@@ -152,10 +152,10 @@ to a pegenaut-scoped session.
 Tool mapping for common user phrases:
 
 - "search synaipse for X" / "was wissen wir über X" → `synaipse_search`
-- "verwandte notes zu X" → `synaipse_related`, `synaipse_backlinks`
+- "verwandte notes zu X" → `synaipse_related`, `synaipse_links`
 - "dokumentiere in synaipse" / "save to memory" → `synaipse_write_note`
 - "update die note über X" → `synaipse_read_note` then `synaipse_update_note`
-- "was steht an" / "recent" / "stale" → `synaipse_todos`, `synaipse_recent`, `synaipse_stale`
+- "was steht an" / "recent" / "stale" → `synaipse_todos`, `synaipse_list`, `synaipse_stale`
 - "gib mir den projekt-kontext" / cold-start of a session → `synaipse_prime`
 
 Do NOT:
