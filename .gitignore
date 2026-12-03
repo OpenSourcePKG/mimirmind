@@ -23,3 +23,7 @@ usbboot/
 # stray npm lockfile — this is a C++/CMake repo, no JS runtime dependency.
 /package-lock.json
 /doc/book/
+# Real e-mail fixtures (private correspondence) — local only, never committed.
+/samples/emails/
+# Nsight Compute reports — large binaries, local only.
+/research/ncu-reports-*/
