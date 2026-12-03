@@ -112,6 +112,10 @@ private:
     void runKolibriMoe(std::size_t blockIdx, const float* din, std::size_t T,
                        BlockBuffers& buffers);
 
+    /// Always-on shared expert (ungated SwiGLU), added onto moeAccumBuf.
+    void runKolibriSharedExpert(std::size_t blockIdx, const float* din,
+                                std::size_t T, BlockBuffers& buffers);
+
     /// Dump one [Trow, dim] F32 stage to `<prefix>-blk{N}-<stage>.bin` (no-op
     /// when the prefix is empty); matches the llama-parity-dump layout.
     void dumpStage(const char* stage, std::size_t blockIdx, const float* p,
@@ -125,6 +129,13 @@ private:
     runtime::OpProfiler&           _opProfiler;
     bool                           _moeGroupEnabled;
     bool                           _moeFusedDownEnabled;
+    // 5.34.33: prefill chunks with T >= this run the routed experts through
+    // the FP4-TC grouped GEMM (each routed expert read once per chunk) instead
+    // of the fused-K kernels (K experts re-read per token). Default 16
+    // (GB10: TTFT 14.8 s -> 3.0 s on a 2k-token prompt, Pegenaut check
+    // unchanged); MIMIRMIND_KOLIBRI_MOE_GROUPED_MIN_T overrides, 0 = off.
+    std::size_t                    _moeGroupedMinT{16};
+    bool                           _moeSiluFuse{false};
     std::string                    _parityDumpPrefix;
     // Host-side top-6 routing scratch (sigmoid select-on-bias, no renorm),
     // grown to T*expertUsedCount per call; reused across calls.

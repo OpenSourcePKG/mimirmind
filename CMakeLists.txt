@@ -1567,6 +1567,7 @@ add_library(mimirmind_engine OBJECT
     src/runtime/arch/Gemma4E4BBackend.cpp
     src/runtime/arch/Gemma4MoeBackend.cpp
     src/runtime/arch/Kolibri1Backend.cpp
+    src/runtime/arch/MoeGroupedTcRunner.cpp
     src/runtime/arch/Qwen2Backend.cpp
     src/runtime/arch/Qwen3_5Backend.cpp
     src/runtime/arch/Qwen3_5DenseBackend.cpp

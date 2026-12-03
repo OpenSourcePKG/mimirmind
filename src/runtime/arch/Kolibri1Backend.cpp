@@ -2,6 +2,7 @@
 // Copyright 2026 Stefan Werfling
 
 #include "runtime/arch/Kolibri1Backend.hpp"
+#include "runtime/arch/MoeGroupedTcRunner.hpp"
 
 #include "compute/ComputeMatmul.hpp"
 #include "compute/ComputeOps.hpp"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -52,7 +54,19 @@ Kolibri1Backend::Kolibri1Backend(const model::LlmConfig&       config,
       _gmm(gmm),
       _opProfiler(opProfiler),
       _moeGroupEnabled(moeGroupEnabled),
-      _moeFusedDownEnabled(moeFusedDownEnabled) {}
+      _moeFusedDownEnabled(moeFusedDownEnabled) {
+    if (const char* g = std::getenv("MIMIRMIND_KOLIBRI_MOE_GROUPED_MIN_T")) {
+        const long v = std::strtol(g, nullptr, 10);
+        _moeGroupedMinT = v > 0 ? static_cast<std::size_t>(v) : 0;
+    }
+    MM_LOG_INFO("kolibri1",
+                "prefill routed experts: grouped FP4-TC GEMM for T >= {} "
+                "(0 = off, MIMIRMIND_KOLIBRI_MOE_GROUPED_MIN_T)",
+                _moeGroupedMinT);
+    if (const char* sf = std::getenv("MIMIRMIND_MOE_SILU_FUSE")) {
+        _moeSiluFuse = (sf[0] == '1' && sf[1] == '\0');
+    }
+}
 
 void Kolibri1Backend::runBlock(std::size_t   blockIdx,
                                float*        x,
@@ -418,6 +432,28 @@ void Kolibri1Backend::runKolibriMoe(std::size_t blockIdx, const float* din,
                 kwDev[i]  = _selW[i];
             }
         }
+        // 5.34.33: long prefill chunks take the FP4-TC grouped GEMM — every
+        // routed expert is read once per chunk instead of K experts per token.
+        // Not for the REAP norm probe below (it needs the fused-K down kernel).
+        MoeGroupedTcRunner grouped{_ops, _moeSiluFuse};
+        if (_moeGroupEnabled && _moeGroupedMinT > 0 && T >= _moeGroupedMinT &&
+            _ops.supportsMoeGrouping() &&
+            !stageTapWants("moe_expert_norm", blockIdx) &&
+            grouped.available(gExps, uExps, dExps)) {
+            const std::size_t R = T * K;
+            auto* const expOffset = buffers.moeGroupOffset.as<std::int32_t>();
+            auto* const rowSrcTok = buffers.moeGroupRowTok.as<std::int32_t>();
+            float* const rowKw    = buffers.moeGroupRowKw.as<float>();
+            auto* const asnToRow  = buffers.moeGroupAsnRow.as<std::int32_t>();
+            _ops.moeGroupBuildAsync(expIdx, kwDev, expOffset, rowSrcTok, rowKw,
+                                    asnToRow, R, nExperts, K);
+            // Overwrites moeAccum with the weighted routed sum (token order).
+            grouped.run(
+                buffers, din, gExps, uExps, dExps, expOffset, asnToRow,
+                rowSrcTok, kwDev, moeAccum, R, nExperts, K, d_model, nFfExp, T);
+            runKolibriSharedExpert(blockIdx, din, T, buffers);
+            return;
+        }
         const std::size_t sfbGu = mo::moeSwizzledScaleStride(nFfExp, d_model / 16);
         const std::size_t sfbDn = mo::moeSwizzledScaleStride(d_model, nFfExp / 16);
         _gmm.moeGateUpFusedKTcBatchedAsync(
@@ -505,6 +541,19 @@ void Kolibri1Backend::runKolibriMoe(std::size_t blockIdx, const float* din,
             tapStageHost("moe_expert_norm", blockIdx, norms.data(), T, K);
         }
     }
+
+    runKolibriSharedExpert(blockIdx, din, T, buffers);
+}
+
+void Kolibri1Backend::runKolibriSharedExpert(std::size_t blockIdx, const float* din,
+                                             std::size_t T, BlockBuffers& buffers) {
+    const std::size_t d_model  = _config.embeddingLength;
+    const std::size_t nFfShexp = _config.expertSharedFeedForwardLength;  // 512
+    float* const gateOut   = buffers.gateOut.as<float>();
+    float* const upOut     = buffers.upOut.as<float>();
+    float* const expertOut = buffers.expertOutBuf.as<float>();
+    float* const moeAccum  = buffers.moeAccumBuf.as<float>();
+    float* const scratch   = buffers.matmulScratch.as<float>();
 
     // --- always-on shared expert (ungated SwiGLU), added to the accum -----
     const auto& gSh = requireBlk(_weights, blockIdx, "ffn_gate_shexp.weight");
