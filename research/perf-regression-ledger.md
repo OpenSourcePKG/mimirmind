@@ -3,6 +3,29 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — Fold + separate cuDNN Q/KV buckets (5.21.21 / 5.21.22) — MEASURED, not deployed
+
+**Model:** qwen3.6 (`config.serve.qwen.bak.json` + `prod_qwen.env`, MAXBATCH 16), perf-src
+build with 9918eee (fold, default ON for fold-capable Qwen) + 023c283 (Q bucket). Prod
+(kolibri1, bin c64acef4) unchanged; kolibri1 runs neither path (no fold, no paged cuDNN).
+Windows 11/12 (`backup-gdnaudit/gdn_window1{1,2}.sh`), prod restored after each.
+
+**Root cause (window 11, DECODE_PROFILE per prefill forward):** the cuDNN SDPA ragged graph
+used ONE bucket for Q and KV, so Q was padded to the KV power-of-two bucket. `attn.paged` per
+chunk: 26 ms at pos 0, 540 ms at pos 8192 (bucket 16k), 1868 ms at pos 16384 (bucket 32k),
+1957 ms for T=991 at pos 18432 — T-independent, ~7 s of a 16k TTFT.
+
+| metric (GB10) | before | after |
+|---|---|---|
+| attn.paged, 2048-chunk at pos 16384 | 1868 ms | 176 ms |
+| 16k-token prompt TTFT (19.4k tok) | 13.7-13.9 s | 7.6-8.1 s |
+| warm follow-up at pos 18k / 28k | 2.39 s / - | 0.53 s / 0.38 s |
+| 4 decoders + 16k: gap p50 / max | 0.93 / 2.6 s | 0.75-0.79 / 0.90 s |
+| 4 decoders + 2x4x8k: wall / gap max | 36 / 1.2 s | 30 / 0.80 s |
+| conc16 x 2k cold prefill wall | 13.4-13.9 s | 13.4 s |
+
+Needle + warm follow-up correct; errlines=3 is pre-existing (also in off runs).
+
 ## 2026-12-02 — GDN serving-prefill audit (5.21.15) — MEASUREMENT ONLY, no deploy
 
 **Model:** qwen3.6 (NOT prod since kolibri1 became primary; qwen config
