@@ -1071,7 +1071,8 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
     st->startPosDev = _e.ops()->allocate(maxBatch * sizeof(std::int32_t));
 
     // 5.28.1.2.b — cross-slot GDN prefix sharing store. Cap default OFF
-    // (MIMIRMIND_GDN_XSLOT=1 opts in); LRU entry cap via MIMIRMIND_GDN_XSLOT_MAX.
+    // (MIMIRMIND_GDN_XSLOT=1 opts in); LRU entry cap via MIMIRMIND_GDN_XSLOT_MAX,
+    // LRU byte budget via MIMIRMIND_GDN_XSLOT_MAX_MIB.
     // Key granularity == the prefill chunk (the SSM-checkpoint boundary, so the
     // stored SSM state and KV both align at the same positions).
     // 5.28.1.2.b DEFAULT ON for GDN-hybrid (recurrent) backends — gates green
@@ -1095,12 +1096,23 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
         const long v = std::atol(xm);
         if (v > 0) xslotMax = static_cast<std::size_t>(v);
     }
+    // Byte budget: the entry cap alone does not bound memory, because an
+    // image's KV part grows with its prefix length (64 entries near maxContext
+    // reach tens of GiB). Default 16 GiB keeps the measured RAG working set
+    // (~133 MiB/entry, ~8.5 GiB at 64) fully cached; 0 = unbounded.
+    std::size_t xslotMaxMib = 16384;
+    if (const char* xb = std::getenv("MIMIRMIND_GDN_XSLOT_MAX_MIB")) {
+        const long v = std::atol(xb);
+        if (v >= 0) xslotMaxMib = static_cast<std::size_t>(v);
+    }
     const std::size_t xblk = prefillChunkSize() ? prefillChunkSize() : 512;
-    st->xstore.prefixIndex = std::make_unique<GdnPrefixIndex>(xblk, xslotMax);
+    st->xstore.prefixIndex = std::make_unique<GdnPrefixIndex>(
+        xblk, xslotMax, xslotMaxMib * std::size_t{1024} * 1024);
     if (st->xstore.xslot) {
         MM_LOG_INFO("serving",
                     "5.28.1.2.b cross-slot GDN prefix sharing ENABLED "
-                    "(blockSize={} tok, maxEntries={})", xblk, xslotMax);
+                    "(blockSize={} tok, maxEntries={}, maxMiB={})",
+                    xblk, xslotMax, xslotMaxMib);
     }
 
     st->xBufB   = _e.ops()->allocate(maxBatch * st->d_model  * sizeof(float));
@@ -2498,6 +2510,9 @@ std::uint64_t ServingSession::snapshotSlotToPrefixImage(
     for (std::size_t L = 0; L < st.blockCount; ++L) {
         if (_e.config().isRecurrentLayer(L)) ++nRec;
     }
+    // The image is a copy of slot KV + recurrent state: book it as kv_cache so
+    // GET /v1/system/memory shows it instead of lumping it into "unknown".
+    core::gpu::ScopedAllocCategory _kc{core::gpu::AllocCategory::KvCache};
     ServingState::CrossSlotPrefixStore::PrefixImage img;
     img.pos   = pos;
     img.state = _e.ops()->allocate(nRec * stElems * sizeof(float));
@@ -2546,8 +2561,9 @@ std::uint64_t ServingSession::snapshotSlotToPrefixImage(
     // back in `evicted` (keep the existing entry); LRU victims also come back —
     // free every returned image's device memory.
     const std::uint64_t pid = st.xstore.nextPayloadId++;
+    const std::size_t imgBytes = img.state.bytes() + img.conv.bytes() + img.kv.bytes();
     std::vector<std::uint64_t> evicted;
-    st.xstore.prefixIndex->insert(tokens, pos, pid, evicted);
+    st.xstore.prefixIndex->insert(tokens, pos, pid, imgBytes, evicted);
     // Freeing a device image (an evicted LRU victim OR our own `img` when the
     // prefix was already cached) is an IMMEDIATE host-side free, but the producer
     // fill-copies are queued stream-ordered — freeing a buffer with an in-flight
