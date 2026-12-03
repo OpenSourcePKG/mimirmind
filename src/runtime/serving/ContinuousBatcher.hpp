@@ -391,6 +391,17 @@ private:
     /// without decoders the whole backlog is prefilled (pre-5.21.21 behaviour).
     void runPendingPrefills();
 
+    /// 5.21.21 — vLLM-style fold: ONE ragged forward carrying every decode
+    /// token plus the budgeted prefill chunk(s) of the pending eager slots.
+    /// Returns false without doing anything unless pending and decoding slots
+    /// coexist (no in-band prefill). Runs the forward without `_mtx`.
+    bool runFoldStep();
+
+    /// 5.21.21 — warm checkpoint / cross-slot snapshot for a pending slot whose
+    /// live state sits at `pos` (same rules as the one-shot chunk loop).
+    void checkpointPendingSlot(std::size_t slot, std::size_t pos,
+                               const std::vector<std::int32_t>& prompt);
+
     /// 5.21.21 — re-apply the slot's request sampling params + tool constraint
     /// (fresh RNG, penalty window = prompt tail, grammar reset) so discarded
     /// draws never leak into its first real token. Caller must NOT hold `_mtx`.
@@ -461,20 +472,25 @@ private:
     // 5.21.21 — decode-interleaved eager prefill. Before, an eagerly-admitted
     // slot (the pressure gate's no-backlog case, warm/cross-slot hits) prefilled
     // its WHOLE prompt before the next decode step: a 16k prompt froze every live
-    // stream for 14-32 s. Now, while other slots decode, each iteration ingests
+    // stream for 14-47 s. Now, while other slots decode, each iteration ingests
     // at most `_interleaveTokens` prompt tokens (vLLM chunked-prefill token
-    // budget) and then runs the decode step. DEFAULT OFF (opt-in
-    // MIMIRMIND_PREFILL_INTERLEAVE=1); budget MIMIRMIND_PREFILL_INTERLEAVE_TOKENS
-    // (default = _prefillChunk). GB10 A/B 2026-12-02: decode gaps 13-68 s ->
-    // ~1-2 s p50, but the separate decode forward per budget costs the prefill
-    // +48-52% TTFT (qwen3.6 16k, kolibri1 16k) and up to 3x burst wall on
-    // kolibri1 (no cross-slot batching at a 512 budget). Default-on needs the
-    // decode rows folded into the prefill forward instead (roadmap 5.21.21).
+    // budget, MIMIRMIND_PREFILL_INTERLEAVE_TOKENS, default = _prefillChunk),
+    // folded with every decode token into ONE ragged forward (runFoldStep).
+    // GB10 qwen3.6 A/B 2026-12-03: 16k TTFT +-0%, decode gap p50 13.8 -> 0.9 s
+    // (max = one chunk forward, 2.6 s at 16k context), 2x4x8k +4% wall, 3x4x2k
+    // with 8 decoders +33% wall (budget serialises small prompts). Set in the
+    // ctor: DEFAULT ON where the fold is available (ragged substrate), opt-in
+    // elsewhere (the separate-decode-step fallback costs +43-50% burst wall on
+    // kolibri1). MIMIRMIND_PREFILL_INTERLEAVE=0/1 overrides.
     bool             _prefillInterleave{false};
     std::size_t      _interleaveTokens{0};
     // MIMIRMIND_PREFILL_TRACE — log per-chunk prefill and per-step decode wall
     // times (diagnostics for the interleave TTFT overhead; off by default).
     bool             _prefillTrace{false};
+    // Fold the interleaved prefill chunk and the decode tokens into one ragged
+    // forward (needs prefillMaxRows > 0). On with interleave; rollback
+    // MIMIRMIND_PREFILL_INTERLEAVE_FOLD=0 (separate decode step).
+    bool             _interleaveFold{false};
     // Per-mixed-forward token budget (InferenceEngine::servingPrefillMaxRows()).
     std::size_t      _prefillMaxRows{0};
     // 5.21-III TRUE MIXED STEP — fold each slot's prefill chunk OR decode token

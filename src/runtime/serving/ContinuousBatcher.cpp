@@ -103,7 +103,15 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
         _mixedStep         = false;
     }
     // 5.21.21 — decode-interleaved eager prefill (see header). Needs chunked
-    // prefill; the budget defaults to one chunk.
+    // prefill; the budget defaults to one chunk. DEFAULT ON exactly where the
+    // fold (decode rows inside the prefill forward) is available: the ragged
+    // multi-slot substrate (prefillMaxRows > 0) with ragged prefill legal for the
+    // arch (qwen4_exp forces mixed/batched prefill off above). Elsewhere (e.g.
+    // kolibri1) the separate-decode-step variant costs +43-50% burst wall, so
+    // it stays opt-in there. MIMIRMIND_PREFILL_INTERLEAVE=0/1 overrides.
+    const bool foldCapable =
+        _prefillMaxRows > 0 && (_mixedStep || _mixedBatchPrefill);
+    _prefillInterleave = foldCapable;
     if (const char* il = std::getenv("MIMIRMIND_PREFILL_INTERLEAVE")) {
         _prefillInterleave = (il[0] == '1' && il[1] == '\0');
     }
@@ -112,6 +120,12 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
     }
     _interleaveTokens = _prefillChunk;
     _prefillTrace = std::getenv("MIMIRMIND_PREFILL_TRACE") != nullptr;
+    // Fold needs the ragged multi-slot forward (prefillMaxRows > 0: Qwen paged
+    // substrate). Without it (kolibri1, L0) the separate decode step remains.
+    _interleaveFold = _prefillInterleave && foldCapable;
+    if (const char* fo = std::getenv("MIMIRMIND_PREFILL_INTERLEAVE_FOLD")) {
+        if (fo[0] == '0' && fo[1] == '\0') _interleaveFold = false;
+    }
     if (const char* it = std::getenv("MIMIRMIND_PREFILL_INTERLEAVE_TOKENS")) {
         const long v = std::strtol(it, nullptr, 10);
         if (v > 0) _interleaveTokens = static_cast<std::size_t>(v);
@@ -182,13 +196,13 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
                 "maxInflight={} maxInflightPerTenant={} eosId={} prefillChunk={} "
                 "mixedBatchPrefill={} mixedStep={} mixedStepPressureGate={} "
                 "prefillMaxRows={} gdnWarmSlot={} thinkBudget={} "
-                "prefillInterleave={})",
+                "prefillInterleave={} interleaveFold={})",
                 maxBatch, maxContext, _maxInflight,
                 _maxInflightPerTenant, eosId, _prefillChunk,
                 _mixedBatchPrefill ? 1 : 0, _mixedStep ? 1 : 0,
                 (_mixedStep && _mixedStepPressureGate) ? 1 : 0, _prefillMaxRows,
                 _warmSlot ? 1 : 0, _thinkBudget,
-                _prefillInterleave ? _interleaveTokens : 0);
+                _prefillInterleave ? _interleaveTokens : 0, _interleaveFold ? 1 : 0);
 }
 
 ContinuousBatcher::~ContinuousBatcher() {
@@ -936,6 +950,269 @@ std::size_t ContinuousBatcher::advanceSlotPrefill(std::size_t slot, std::size_t 
     return used;
 }
 
+void ContinuousBatcher::checkpointPendingSlot(std::size_t slot, std::size_t pos,
+                                              const std::vector<std::int32_t>& prompt) {
+    // Same capture rules as the one-shot chunk loop: warm SSM checkpoint at every
+    // C-aligned boundary and at promptLen; the cross-slot store snapshot only at
+    // the deepest C-aligned boundary. `prompt` must hold the tokens when _xslot
+    // (only its size is used otherwise). The live state must sit at `pos`.
+    const std::size_t C = _prefillChunk;
+    const std::size_t L = prompt.size();
+    if (C == 0) {
+        return;
+    }
+    if (_warmSlot && (pos % C == 0 || pos == L)) {
+        _engine.captureSlotSsmCkpt(slot, pos);
+    }
+    const std::size_t deepest = (L / C) * C;
+    if (_xslot && deepest > 0 && pos == deepest) {
+        // Deferred LRU frees drain after the next flushed forward.
+        _engine.snapshotSlotToPrefixImage(slot, deepest, prompt.data());
+    }
+}
+
+bool ContinuousBatcher::runFoldStep() {
+    // One ragged forward over [0,nActive): every decoding slot contributes its
+    // next token, every pending eager slot its next prompt chunk (budgeted,
+    // C-aligned, no slivers; at least the 1-token feed row). Same substrate and
+    // row semantics as runMixedStep, but driving the eager `pos` state machine
+    // (checkpoints, cross-slot snapshot, commitPrefilledSlot) so warm-slot /
+    // cross-slot reuse keep working. Returns false (and does nothing) unless a
+    // pending slot and a decoding slot coexist with no in-band prefill.
+    struct Row {
+        enum class Kind : std::uint8_t { Hole, Decode, Prefill } kind{Kind::Hole};
+        std::size_t newPos{0};
+        bool        finishes{false};
+    };
+    std::size_t nActive = 0;
+    std::vector<std::vector<std::int32_t>>       chunkStore;
+    std::vector<std::span<const std::int32_t>>   chunks;
+    std::vector<std::size_t>                     startPos;
+    std::vector<std::shared_ptr<ServingRequest>> reqs;
+    std::vector<Row>                             rows;
+    std::vector<std::size_t>                     resetFirst;
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        bool pending = false, decoding = false, inBand = false;
+        for (std::size_t i = 0; i < _maxBatch; ++i) {
+            const Slot& s = _slots[i];
+            if (!s.occupied) continue;
+            nActive = i + 1;
+            if (s.pendingPrefill) {
+                pending = true;
+            } else if (_mixedStep && s.prefillPos < s.promptLen) {
+                inBand = true;
+            } else {
+                decoding = true;
+            }
+        }
+        if (!pending || !decoding || inBand || nActive == 0) {
+            return false;
+        }
+        if (_prefillMaxRows <= nActive) {
+            return false;
+        }
+        chunkStore.resize(nActive);
+        chunks.resize(nActive);
+        startPos.assign(nActive, 0);
+        reqs.resize(nActive);
+        rows.assign(nActive, Row{});
+
+        // Budget for prefill rows beyond the one row every slot gets.
+        std::size_t extra = std::min(_interleaveTokens, _prefillMaxRows - nActive);
+        const std::size_t C = _prefillChunk;
+        // FCFS over pending slots for the budget.
+        std::vector<std::size_t> order;
+        for (std::size_t i = 0; i < nActive; ++i) {
+            if (_slots[i].occupied && _slots[i].pendingPrefill) order.push_back(i);
+        }
+        std::stable_sort(order.begin(), order.end(), [this](std::size_t a, std::size_t b) {
+            return _slots[a].admitAt < _slots[b].admitAt;
+        });
+        std::vector<std::size_t> take(nActive, 1);
+        bool gaveAny = false;
+        for (std::size_t i : order) {
+            const Slot& s = _slots[i];
+            const std::size_t full = std::min(C - (s.pos % C), s.promptLen - s.pos);
+            if (full - 1 <= extra) {
+                take[i] = full;
+                extra  -= full - 1;
+                gaveAny = true;
+            } else if (!gaveAny && extra > 0) {
+                take[i] = 1 + extra;   // budget < C: clipped first chunk
+                extra   = 0;
+                gaveAny = true;
+            }   // else: 1-token feed row only (no sliver chunk)
+        }
+
+        for (std::size_t i = 0; i < nActive; ++i) {
+            Slot& s = _slots[i];
+            if (!s.occupied) {
+                chunkStore[i] = {0};
+                chunks[i]     = std::span<const std::int32_t>(chunkStore[i]);
+                continue;
+            }
+            reqs[i] = s.req;
+            if (s.pendingPrefill) {
+                const std::size_t c = take[i];
+                chunkStore[i].assign(s.prompt.begin() + s.pos,
+                                     s.prompt.begin() + s.pos + c);
+                startPos[i]      = s.pos;
+                rows[i].kind     = Row::Kind::Prefill;
+                rows[i].newPos   = s.pos + c;
+                rows[i].finishes = (rows[i].newPos == s.promptLen);
+                if (!rows[i].finishes) {
+                    s.samplingDirty = true;
+                } else if (s.samplingDirty) {
+                    resetFirst.push_back(i);
+                }
+            } else {
+                chunkStore[i] = { s.lastTok };
+                startPos[i]   = s.pos;
+                rows[i].kind  = Row::Kind::Decode;
+            }
+            chunks[i] = std::span<const std::int32_t>(chunkStore[i]);
+        }
+    }
+
+    if (_xslot) {
+        _engine.drainPrefixImageFrees();   // previous forward flushed
+    }
+    for (std::size_t si : resetFirst) {
+        resetSlotSampling(si);
+    }
+
+    std::vector<std::int32_t>  outTok(nActive, -1);
+    std::vector<TokenLogprobs> lps(nActive);
+    const auto tf0 = std::chrono::steady_clock::now();
+    try {
+        _engine.prefillSlotsBatched(/*firstSlot=*/0, chunks, startPos,
+                                    /*produceToken=*/true, outTok, &lps);
+    } catch (const std::exception& ex) {
+        std::lock_guard<std::mutex> lk(_mtx);
+        for (std::size_t i = 0; i < nActive; ++i) {
+            Slot& s = _slots[i];
+            if (s.occupied) {
+                {
+                    std::lock_guard<std::mutex> rl(s.req->mtx);
+                    s.req->error = std::string("fold step failed: ") + ex.what();
+                    s.req->done  = true;
+                    s.req->cv.notify_all();
+                }
+                releaseXslotPin(s);
+                endSlotKv(s);
+                s.occupied       = false;
+                s.pendingPrefill = false;
+                s.req.reset();
+                s.prompt.clear();
+            }
+        }
+        _cv.notify_all();
+        return true;
+    }
+    if (_prefillTrace) {
+        std::size_t rowsTot = 0;
+        for (const auto& c : chunks) rowsTot += c.size();
+        MM_LOG_INFO("serving", "prefill-trace fold nSeq={} rows={} ms={:.1f}",
+                    nActive, rowsTot, msSince(tf0));
+    }
+
+    struct Done {
+        std::size_t                     slot;
+        std::shared_ptr<ServingRequest> req;
+        std::int32_t                    tok;
+        TokenLogprobs                   lp;
+    };
+    std::vector<Done> done;
+    std::vector<std::pair<std::size_t, std::size_t>> ckpts;   // (slot, pos)
+    std::vector<std::vector<std::int32_t>>           ckptPrompts;
+    bool freedSlot = false;
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        for (std::size_t i = 0; i < nActive; ++i) {
+            Slot& s = _slots[i];
+            if (rows[i].kind == Row::Kind::Hole || !s.occupied || s.req != reqs[i]) {
+                continue;
+            }
+            bool cancelled = false;
+            {
+                std::lock_guard<std::mutex> rl(s.req->mtx);
+                cancelled = s.req->cancelled;
+            }
+            if (cancelled) {
+                {
+                    std::lock_guard<std::mutex> rl(s.req->mtx);
+                    s.req->done = true;
+                    s.req->cv.notify_all();
+                }
+                s.pendingPrefill = false;
+                retireSlot(i, /*keepWarm=*/false);
+                freedSlot = true;
+                continue;
+            }
+            if (rows[i].kind == Row::Kind::Prefill) {
+                if (rows[i].finishes) {
+                    done.push_back({i, s.req, outTok[i], std::move(lps[i])});
+                } else {
+                    s.pos = rows[i].newPos;
+                    const std::size_t C = _prefillChunk;
+                    const std::size_t deepest = (s.promptLen / C) * C;
+                    if ((_warmSlot && s.pos % C == 0) || (_xslot && s.pos == deepest)) {
+                        ckpts.emplace_back(i, s.pos);
+                        ckptPrompts.push_back(_xslot ? s.prompt
+                                                     : std::vector<std::int32_t>(s.promptLen));
+                    }
+                }
+                continue;
+            }
+            // Decode row — identical bookkeeping to the decode step.
+            std::int32_t t = outTok[i];
+            applyThinkBudget(s, t);
+            {
+                std::lock_guard<std::mutex> rl(s.req->mtx);
+                s.req->tokens.push_back(t);
+                s.req->logprobs.push_back(std::move(lps[i]));
+                s.req->cv.notify_all();
+            }
+            s.lastTok = t;
+            ++s.produced;
+            const bool ctxFull = (s.pos + 2 >= _maxContext);
+            const bool stop = (_eosId >= 0 && t == _eosId) || isStop(t, s) ||
+                              s.produced >= s.maxNew || ctxFull;
+            if (stop) {
+                {
+                    std::lock_guard<std::mutex> rl(s.req->mtx);
+                    s.req->done = true;
+                    s.req->cv.notify_all();
+                }
+                retireSlot(i, /*keepWarm=*/true);
+                freedSlot = true;
+                continue;
+            }
+            ++s.pos;
+        }
+    }
+    for (std::size_t k = 0; k < ckpts.size(); ++k) {
+        checkpointPendingSlot(ckpts[k].first, ckpts[k].second, ckptPrompts[k]);
+    }
+    for (Done& d : done) {
+        std::vector<std::int32_t> prompt;
+        {
+            std::lock_guard<std::mutex> lk(_mtx);
+            const Slot& s = _slots[d.slot];
+            if (!s.occupied || s.req != d.req) continue;
+            prompt = _xslot ? s.prompt : std::vector<std::int32_t>(s.promptLen);
+        }
+        checkpointPendingSlot(d.slot, prompt.size(), prompt);
+        commitPrefilledSlot(d.slot, d.req, d.tok, std::move(d.lp));
+        freedSlot = true;
+    }
+    if (freedSlot) {
+        _cv.notify_all();
+    }
+    return true;
+}
+
 void ContinuousBatcher::runPendingPrefills() {
     // Snapshot the pending set + whether anything is decoding. An in-band
     // (mixed-step) prefill in flight disables the budget: those iterations are
@@ -968,6 +1245,10 @@ void ContinuousBatcher::runPendingPrefills() {
         return;
     }
     const bool        capped = decoding && !inBand;
+    if (_prefillTrace) {
+        MM_LOG_INFO("serving", "prefill-trace pending n={} decoding={} inBand={} capped={}",
+                    pend.size(), decoding ? 1 : 0, inBand ? 1 : 0, capped ? 1 : 0);
+    }
     std::size_t       budget = capped ? _interleaveTokens
                                       : std::numeric_limits<std::size_t>::max();
     // First come, first served — a long prompt is not starved by later short ones.
@@ -1102,9 +1383,14 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
         std::vector<std::int32_t> firstTok(N, -1);
         std::vector<TokenLogprobs> lps(N);   // 8.19.14 (opt-in per slot)
         bool ok = true;
+        const auto tb0 = std::chrono::steady_clock::now();
         try {
             _engine.prefillSlotsBatched(run[k], chunks, startPos,
                                         /*produceToken=*/true, firstTok, &lps);
+            if (_prefillTrace) {
+                MM_LOG_INFO("serving", "prefill-trace batched first={} n={} tok={} ms={:.1f}",
+                            run[k], N, tokBudget, msSince(tb0));
+            }
         } catch (const std::exception& ex) {
             ok = false;
             const std::string msg = std::string("prefill failed: ") + ex.what();
@@ -1443,6 +1729,11 @@ void ContinuousBatcher::workerLoop() {
                 }
                 _engine.restoreSlotSsmCkptAtPos(si, start);
             }
+            // vLLM-style: while slots decode, fold the budgeted prefill chunk(s)
+            // and every decode token into ONE ragged forward (Qwen substrate).
+            if (_interleaveFold && runFoldStep()) {
+                continue;
+            }
             runPendingPrefills();
         } else if (_mixedBatchPrefill || _mixedStep) {
             // 5.21-III MULTI-SLOT — batch each maximal CONTIGUOUS run of admitted
@@ -1662,14 +1953,7 @@ void ContinuousBatcher::workerLoop() {
                 if (_xslot) prompt = s.prompt;
                 else        prompt.resize(s.promptLen);
             }
-            const std::size_t L = prompt.size();
-            if (_warmSlot) {
-                _engine.captureSlotSsmCkpt(fd.slot, L);
-            }
-            if (_xslot && _prefillChunk > 0 && L > 0 && L % _prefillChunk == 0) {
-                // Deferred LRU frees drain after the next chunked prefill flush.
-                _engine.snapshotSlotToPrefixImage(fd.slot, L, prompt.data());
-            }
+            checkpointPendingSlot(fd.slot, prompt.size(), prompt);
             commitPrefilledSlot(fd.slot, fd.req, fd.tok, std::move(fd.lp));
             freedSlot = true;   // commit may retire (EOS / maxNew) — wake admits
         }
