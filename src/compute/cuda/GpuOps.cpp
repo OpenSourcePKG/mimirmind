@@ -997,13 +997,15 @@ void GpuOps::stagedInt32ToDevice(std::int32_t* devicePtr,
     if (!_perKernelCurLenStaging && devicePtr == _curLenSlotUsm) {
         return;
     }
-    appendMemoryCopy(devicePtr, _scalarRing.stage(value), sizeof(std::int32_t));
+    appendMemoryCopy(devicePtr, _scalarRing.stage(value, _ctx.stream().handle()),
+                     sizeof(std::int32_t));
 }
 
 void GpuOps::updateDecodeCurLen(std::int32_t v) {
     // Raw staging bypassing the gate — the single per-token curLen update the
     // engine issues outside the captured region.
-    appendMemoryCopy(_curLenSlotUsm, _scalarRing.stage(v), sizeof(std::int32_t));
+    appendMemoryCopy(_curLenSlotUsm, _scalarRing.stage(v, _ctx.stream().handle()),
+                     sizeof(std::int32_t));
 }
 
 // ---- Real (non-stub) implementations --------------------------------
