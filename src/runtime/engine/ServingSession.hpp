@@ -15,6 +15,7 @@
 
 namespace mimirmind::runtime { class KvCache; }   // nextn (MTP) KV cache
 namespace mimirmind::model { class ToolCallConstraint; }  // 8.19.13.2
+namespace mimirmind::runtime::serving { class SlotSampling; }
 
 namespace mimirmind::runtime::engine {
 
@@ -204,6 +205,10 @@ public:
     [[nodiscard]] KvStats kvStats() const noexcept;
 
 private:
+    /// The active substrate's per-slot sampling state (L0 slab or paged pool);
+    /// nullptr before ensureServingState.
+    [[nodiscard]] serving::SlotSampling* slotSampling() noexcept;
+
     /// Lazily (re)allocate the Increment-E1 verify scratch for up to
     /// `maxBatch` slots × `depth + 1` verify tokens. Grows monotonically.
     void ensureVerifyCapacity(std::size_t depth);

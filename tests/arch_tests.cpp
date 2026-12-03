@@ -31,6 +31,7 @@
 #include "runtime/thermal/ThermalGuard.hpp"
 #include "runtime/thermal/ThermalProfile.hpp"
 #include "runtime/arch/ArchBackend.hpp"
+#include "runtime/serving/SlotSampling.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1884,6 +1885,45 @@ TEST(toolparser_registry_resolve_unknownArchIsNull) {
     EXPECT_TRUE(reg.resolve("", "llama") == nullptr);
     // An architecture detectFromArch() does not know must NOT throw -> nullptr.
     EXPECT_TRUE(reg.resolve("", "totally-unknown-arch") == nullptr);
+}
+
+// ---- 8.19.5.1 serving::SlotSampling (shared by the paged pool and L0 slab) ---
+
+TEST(slotSampling_greedyIsArgmaxAndRecordsHistory) {
+    mimirmind::runtime::serving::SlotSampling s;
+    s.reset(2);
+    EXPECT_TRUE(s.plainArgmax(0));
+    std::vector<float> row{0.1F, 2.5F, -1.0F, 2.4F};
+    EXPECT_EQ(s.select(0, std::span<float>(row), nullptr), 1);
+    // Slot 1 with an active repetition penalty on token 1 in its prompt tail:
+    // no longer a plain argmax, and the penalised token loses to token 3.
+    mimirmind::compute::SamplingParams p;
+    p.repetitionPenalty = 1.5F;
+    p.penaltyWindow     = 64;
+    const std::vector<std::int32_t> tail{1};
+    s.configure(1, p, 0.0F, tail);
+    EXPECT_TRUE(!s.plainArgmax(1));
+    std::vector<float> row1{0.1F, 2.5F, -1.0F, 2.4F};
+    EXPECT_EQ(s.select(1, std::span<float>(row1), nullptr), 3);
+    // Out-of-range admission is ignored, not a crash.
+    s.configure(7, p, 0.0F, tail);
+    EXPECT_EQ(s.size(), static_cast<std::size_t>(2));
+}
+
+TEST(slotSampling_logprobsFromRawRow) {
+    mimirmind::runtime::serving::SlotSampling s;
+    s.reset(1);
+    mimirmind::compute::SamplingParams p;
+    p.logprobsTopN = 2;
+    s.configure(0, p, 0.0F, {});
+    EXPECT_TRUE(!s.plainArgmax(0));
+    std::vector<float> row{0.0F, std::log(3.0F), 0.0F};
+    mimirmind::runtime::TokenLogprobs lp;
+    EXPECT_EQ(s.select(0, std::span<float>(row), &lp), 1);
+    EXPECT_TRUE(lp.captured);
+    EXPECT_EQ(lp.token, 1);
+    EXPECT_NEAR(lp.logprob, std::log(3.0F / 5.0F), 1e-5F);
+    EXPECT_EQ(lp.top.size(), static_cast<std::size_t>(2));
 }
 
 int main() {

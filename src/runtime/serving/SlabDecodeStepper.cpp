@@ -12,6 +12,8 @@
 #include "runtime/KvCache.hpp"
 #include "runtime/arch/ArchBackend.hpp"
 #include "runtime/serving/KvCacheSlabPool.hpp"
+#include "runtime/serving/SlotSampling.hpp"
+#include "runtime/TokenLogprobs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -85,7 +87,9 @@ std::int32_t SlabDecodeStepper::prefillSlot(
         std::size_t                   slot,
         std::span<const std::int32_t> tokens,
         BlockBuffers&                 prefillSb,
-        bool                          produceToken) {
+        bool                          produceToken,
+        SlotSampling&                 sampling,
+        runtime::TokenLogprobs*       outLp) {
     const std::size_t T = tokens.size();
     if (T == 0) {
         return -1;
@@ -143,24 +147,23 @@ std::int32_t SlabDecodeStepper::prefillSlot(
     // sibling when enabled (1 <= maxT); it is bandwidth-optimal at M=1.
     const core::gguf::GgufTensor* lhP =
         (_w.lmHeadNv != nullptr && 1 <= _lmHeadNvMaxT) ? _w.lmHeadNv : _w.lmHead;
-    _gmm.matmul(lhP->type, lhP->usmPtr, _dims.vocabLm, _dims.dModel,
-                normBuf, 1, logits, _lmScr.as<float>());
+    {
+        const compute::ScopedExactBf16 exactHead{_gmm, _backend.capabilities().lmHeadExact};
+        _gmm.matmul(lhP->type, lhP->usmPtr, _dims.vocabLm, _dims.dModel,
+                    normBuf, 1, logits, _lmScr.as<float>());
+    }
     _ops.flush();
     _ops.readbackToHost(_hostLogits.data(), logits, _dims.vocabLm * sizeof(float));
-    std::size_t best = 0;
-    float       bv   = _hostLogits[0];
-    for (std::size_t v = 1; v < _dims.vocabLm; ++v) {
-        if (_hostLogits[v] > bv) {
-            bv   = _hostLogits[v];
-            best = v;
-        }
-    }
-    return static_cast<std::int32_t>(best);
+    // First token through the slot's sampling state (argmax when greedy).
+    return sampling.select(slot, std::span<float>(_hostLogits.data(), _dims.vocabLm),
+                           outLp);
 }
 
-void SlabDecodeStepper::step(std::span<const std::int32_t> tokens,
-                             std::span<std::int32_t>       outTokens,
-                             BlockBuffers&                 sb) {
+void SlabDecodeStepper::step(std::span<const std::int32_t>        tokens,
+                             std::span<std::int32_t>              outTokens,
+                             BlockBuffers&                        sb,
+                             SlotSampling&                        sampling,
+                             std::vector<runtime::TokenLogprobs>* outLp) {
     const std::size_t nSeq = tokens.size();
     if (nSeq == 0) {
         return;
@@ -214,25 +217,23 @@ void SlabDecodeStepper::step(std::span<const std::int32_t> tokens,
     const core::gguf::GgufTensor* lh =
         (_w.lmHeadNv != nullptr && static_cast<int>(nSeq) <= _lmHeadNvMaxT)
             ? _w.lmHeadNv : _w.lmHead;
-    _gmm.matmul(lh->type, lh->usmPtr, _dims.vocabLm, _dims.dModel,
-                normBuf, nSeq, logits, _lmScr.as<float>());
+    {
+        const compute::ScopedExactBf16 exactHead{_gmm, _backend.capabilities().lmHeadExact};
+        _gmm.matmul(lh->type, lh->usmPtr, _dims.vocabLm, _dims.dModel,
+                    normBuf, nSeq, logits, _lmScr.as<float>());
+    }
     _ops.profileStepEnd();
     _ops.flush();
     _ops.readbackToHost(_hostLogits.data(), logits,
                         nSeq * _dims.vocabLm * sizeof(float));
 
-    // Greedy argmax per slot (serving parity gate).
+    // Per-slot selection (8.19.5.1): sampling params, penalties, tool grammar,
+    // logprobs. Greedy requests with neutral penalties stay a plain argmax.
     for (std::size_t i = 0; i < nSeq; ++i) {
-        const float* row = _hostLogits.data() + i * _dims.vocabLm;
-        std::size_t  best = 0;
-        float        bv   = row[0];
-        for (std::size_t v = 1; v < _dims.vocabLm; ++v) {
-            if (row[v] > bv) {
-                bv   = row[v];
-                best = v;
-            }
-        }
-        outTokens[i] = static_cast<std::int32_t>(best);
+        runtime::TokenLogprobs* lp =
+            (outLp != nullptr && i < outLp->size()) ? &(*outLp)[i] : nullptr;
+        outTokens[i] = sampling.select(
+            i, std::span<float>(_hostLogits.data() + i * _dims.vocabLm, _dims.vocabLm), lp);
     }
 }
 

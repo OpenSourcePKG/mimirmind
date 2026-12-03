@@ -20,6 +20,7 @@ namespace mimirmind::core::gguf { struct GgufTensor; }
 namespace mimirmind::runtime {
 class KvCache;
 struct BlockBuffers;
+struct TokenLogprobs;
 } // namespace mimirmind::runtime
 
 namespace mimirmind::runtime::arch { class ArchBackend; }
@@ -27,6 +28,7 @@ namespace mimirmind::runtime::arch { class ArchBackend; }
 namespace mimirmind::runtime::serving {
 
 class KvCacheSlabPool;
+class SlotSampling;
 
 /**
  * Synchronized batched decode step for the L0 / Xe-LPG serving path
@@ -95,16 +97,20 @@ public:
      * One synchronized batched decode step over the active slot prefix
      * `[0, tokens.size())`. `tokens[i]` is slot i's input token; slot i's
      * slab `KvCache` MUST already sit at that slot's current length (its
-     * position) — the caller prefills / advances it. Writes the greedy
-     * argmax next token per slot into `outTokens` and advances (commits
-     * one token into) each active slab.
+     * position) — the caller prefills / advances it. Selects each slot's
+     * next token through `sampling` (per-slot params, penalties, tool
+     * grammar; greedy requests stay a plain argmax), writes it into
+     * `outTokens`, fills `outLp[i]` for slots that asked for logprobs (when
+     * `outLp` is non-null), and advances (commits one token into) each slab.
      *
      * `sb` is caller-owned block scratch sized for `maxT >= capacity()`.
      * Throws if `tokens.size() > capacity()` or `outTokens.size() != nSeq`.
      */
-    void step(std::span<const std::int32_t> tokens,
-              std::span<std::int32_t>       outTokens,
-              BlockBuffers&                 sb);
+    void step(std::span<const std::int32_t>        tokens,
+              std::span<std::int32_t>              outTokens,
+              BlockBuffers&                        sb,
+              SlotSampling&                        sampling,
+              std::vector<runtime::TokenLogprobs>* outLp = nullptr);
 
     /**
      * Prefill (or extend) slot `slot`'s slab with a `tokens.size()`-token
@@ -114,8 +120,9 @@ public:
      * request and calls this repeatedly for chunked prefill. Commits the
      * chunk into the slab.
      *
-     * When `produceToken` is true (the LAST chunk), returns the greedy first
-     * decode token sampled from the final prompt row; otherwise returns -1.
+     * When `produceToken` is true (the LAST chunk), returns the first decode
+     * token selected by `sampling` for `slot` from the final prompt row (and
+     * fills `outLp` if requested); otherwise returns -1.
      * `prefillSb` is caller-owned block scratch sized for `maxT >= tokens.size()`.
      * Throws if `slot >= capacity()`, `tokens.size() > maxPrefillT`, or the
      * chunk would overflow the slab's context cap.
@@ -124,7 +131,9 @@ public:
     prefillSlot(std::size_t                   slot,
                 std::span<const std::int32_t> tokens,
                 BlockBuffers&                 prefillSb,
-                bool                          produceToken);
+                bool                          produceToken,
+                SlotSampling&                 sampling,
+                runtime::TokenLogprobs*       outLp = nullptr);
 
     [[nodiscard]] std::size_t capacity()    const noexcept { return _capacity; }
     [[nodiscard]] std::size_t maxPrefillT() const noexcept { return _maxPrefillT; }

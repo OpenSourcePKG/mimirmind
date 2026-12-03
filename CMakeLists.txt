@@ -1545,6 +1545,7 @@ add_library(mimirmind_engine OBJECT
     src/runtime/engine/MtpDecoder.cpp
     src/runtime/engine/DFlashDecoder.cpp
     src/runtime/engine/ServingSession.cpp
+    src/runtime/serving/SlotSampling.cpp
     src/runtime/serving/ContinuousBatcher.cpp
     src/runtime/KvCache.cpp
     src/runtime/SsmState.cpp
@@ -1982,6 +1983,8 @@ endif()
 
 add_executable(arch_tests
     tests/arch_tests.cpp
+    src/compute/Sampling.cpp
+    src/runtime/serving/SlotSampling.cpp
     src/compute/Attention.cpp
     src/compute/MoeRouting.cpp
     src/compute/Softmax.cpp
