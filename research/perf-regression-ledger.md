@@ -3,6 +3,30 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — Device-only scratch / KV allocation on GB10 (5.21.26) — A/B, qwen3.6
+
+**Change:** `core::gpu::ScopedDeviceOnlyAlloc` marks kernel-only allocations (paged-KV pool, the large
+`BlockBuffers` activation fields, backend / `MoeGroupedTcRunner` grow scratch). With
+`MIMIRMIND_DEVICE_ALLOC=1` or the per-HW profile flag, `GpuOps::allocate` serves them from `cudaMalloc`
+(zeroed once) instead of `cudaMallocManaged`. Everything the host touches stays managed. A blanket switch
+of all non-weight buffers segfaulted: the host writes embeddings (`embeddingLookup` -> xBuf) and reads
+router logits (`moeTopKRoute` -> upOut) and logits through those pointers.
+
+Same binary, prod qwen3.6 env, fresh server per run, A / A2 = off, B = on:
+
+| | A / A2 | B | delta |
+|---|---|---|---|
+| TTFT 4k | 1.418 / 1.438 s | 1.236 s | -13 % |
+| TTFT 8k | 2.664 / 2.726 s | 2.281 s | -15 % |
+| TTFT 16k | 6.311 / 5.931 s | 5.188 s | -15 % |
+| conc 4x4k / 8x4k / 4x8k / 2x16k aggregate prefill | 2934-2917 / 2973-2916 / 3011-2991 / 2681-2730 tok/s | 3422 / 3460 / 3504 / 3090 | +14..+18 % |
+| 16k under 4 decoders: TTFT / decode ITL in burst | 6.17-6.44 s / 737-747 ms | 5.06 s / 598 ms | -20 % / -19 % |
+| single-stream decode (4k / 16k runs) | 17.7 / 20.5 tok/s | 18.0 / 21.1 | +2..3 % |
+
+- Greedy 12 prompts: A==B 12/12 and A==A2 12/12 (bit-identical). Needle, follow-up OK; 0 illegal access.
+- Profile per prefill forward -23 %: attn.kvwrite 30.5 -> 0.5 ms, gdn.rsplit -46 %, moe.dgemm -40 %,
+  attn.qkv -38 %, gdn.gemm -26 %. Gap to vLLM at 16k: 2.38x -> ~2.0x.
+
 ## 2026-12-04 — Dense prefill projections + managed-memory tax (5.21.25) — MEASUREMENT ONLY
 
 **Tools:** `tools/densebench` (engine rmsnorm / X-quant / row-split kernels #included, cuBLASLt
