@@ -338,6 +338,13 @@ protected:
     // same granularity change as the nSeq==1 fuse) → coherence-gated.
     // OPT-IN, DEFAULT-OFF: MIMIRMIND_GDN_PROJ_FUSE_BATCH=1.
     bool                                _gdnProjFuseBatch{false};
+    // 5.21.27 (L4): at nRow >= this many activation rows (prefill, mixed step)
+    // the batched fuse is skipped and the 4 GDN projections write straight
+    // into their consumer buffers — no gdn_row_split2. Below it (decode
+    // batches) the fuse stays. tools/densebench gdnpaths: the 4-GEMM path is
+    // faster from M=64 up (-21 ms per 2048-row chunk), slower at M=16/32.
+    // MIMIRMIND_GDN_PROJ_SPLIT_MINROWS overrides; 0 = always fuse (V0).
+    std::size_t                         _gdnProjSplitMinRows{64};
     std::vector<compute::ComputeBuffer> _gdnQkvzW;    // [convDim+valueDim, d_model] BF16
     std::vector<compute::ComputeBuffer> _gdnBaW;      // [2*hV, d_model] BF16
     compute::ComputeBuffer              _gdnQkvzOut;  // scratch [(convDim+valueDim)]

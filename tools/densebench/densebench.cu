@@ -25,8 +25,11 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -130,6 +133,131 @@ struct Gemm {
 
 struct Shape { const char* name; int N; int K; int layers; int splitA; int splitB; };
 
+// D[r, n] = sum_k X[r, k] * Wq[n, k] in double (reference for the FP8 paths).
+__global__ void refGemm(const float* X, const float* W, double* D, int M, int N, int K) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (n >= N || r >= M) return;
+    double s = 0;
+    for (int k = 0; k < K; ++k) s += double(X[long(r) * K + k]) * double(W[long(n) * K + k]);
+    D[long(r) * N + n] = s;
+}
+
+// 5.21.27: GDN input projection, qkvz part (qkv N=8192 | z N=4096, K=2048), per layer:
+//   V0 = one X quant + fused GEMM (N=12288, one W scale) + gdn_row_split2 into the consumers
+//   V1 = per GEMM: X quant + GEMM (qkv / z weights with their own W scales), written in place
+//   L3 = V1 with one shared X quant
+// ba (F32 weights) goes through the F32-TC path in the engine in both variants and is left out.
+int gdnPaths(int iters) {
+    const int K = 2048, NA = 8192, NB = 4096, NF = NA + NB, MMAX = 2048;
+    const std::vector<int> ms = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048};
+    Lt lt; Timer tm;
+    float *x, *wf, *yf, *ya, *yb, *amax, *xs, *wsF, *wsA, *wsB;
+    __nv_fp8_storage_t *xq, *wqF, *wqA, *wqB;
+    CK(dmalloc(&x, sizeof(float) * MMAX * K));
+    CK(dmalloc(&wf, sizeof(float) * NF * K));
+    CK(dmalloc(&yf, sizeof(float) * MMAX * NF));
+    CK(dmalloc(&ya, sizeof(float) * MMAX * NA));
+    CK(dmalloc(&yb, sizeof(float) * MMAX * NB));
+    CK(dmalloc(&amax, sizeof(float)));
+    CK(dmalloc(&xs, 2 * sizeof(float)));
+    for (float** p : {&wsF, &wsA, &wsB}) CK(dmalloc(p, 2 * sizeof(float)));
+    CK(dmalloc(&xq, MMAX * K));
+    CK(dmalloc(&wqF, long(NF) * K));
+    // Activations: unit-ish RMSNorm output; z rows of W get a 4x larger range than qkv rows so the
+    // fused per-tensor scale is visibly coarser for qkv (worst case for V0 vs V1).
+    fillF32<<<grid(long(MMAX) * K), 256>>>(x, long(MMAX) * K, 11u);
+    fillF32<<<grid(long(NF) * K), 256>>>(wf, long(NF) * K, 12u);
+    CK(cudaMemset(amax, 0, sizeof(float)));
+    CK(cudaDeviceSynchronize());
+    {
+        std::vector<float> h(long(NF) * K);
+        CK(cudaMemcpy(h.data(), wf, sizeof(float) * h.size(), cudaMemcpyDeviceToHost));
+        for (long i = long(NA) * K; i < long(NF) * K; ++i) h[i] *= 4.0f;
+        CK(cudaMemcpy(wf, h.data(), sizeof(float) * h.size(), cudaMemcpyHostToDevice));
+    }
+    wqA = wqF; wqB = wqF + long(NA) * K;   // per-tensor quant of the slices below
+    auto quantW = [&](const float* w, long n, __nv_fp8_storage_t* q, float* s) {
+        amax_f32<<<grid(n), CUBLAS_FP8_LOCAL>>>(w, amax, n);
+        scale_from_amax<<<1, 1>>>(amax, s, s + 1);
+        cast_f32_to_e4m3<<<grid(n), CUBLAS_FP8_LOCAL>>>(w, q, s + 1, n);
+    };
+    // V0 weights: one scale for the fused tensor. V1 weights: own scale per slice (separate buffer).
+    __nv_fp8_storage_t* wq1 = nullptr;
+    CK(dmalloc(&wq1, long(NF) * K));
+    quantW(wf, long(NF) * K, wqF, wsF);
+    quantW(wf, long(NA) * K, wq1, wsA);
+    quantW(wf + long(NA) * K, long(NB) * K, wq1 + long(NA) * K, wsB);
+    CK(cudaDeviceSynchronize());
+    std::printf("[gdnpaths] qkvz K=%d qkv N=%d z N=%d, per layer (ms) and x30 layers per chunk\n", K, NA, NB);
+    std::printf("%6s | %8s %8s %8s | %8s %8s %8s | %8s %8s\n", "M", "V0", "V1", "L3", "V0x30", "V1x30",
+                "L3x30", "V1-V0", "L3-V0");
+    for (int M : ms) {
+        const long xe = long(M) * K;
+        auto xquant = [&] {
+            amax_f32<<<grid(xe), CUBLAS_FP8_LOCAL>>>(x, amax, xe);
+            scale_from_amax<<<1, 1>>>(amax, xs, xs + 1);
+            cast_f32_to_e4m3<<<grid(xe), CUBLAS_FP8_LOCAL>>>(x, xq, xs + 1, xe);
+        };
+        Gemm gF(lt, NF, M, K, CUDA_R_8F_E4M3, CUDA_R_32F, wsF, xs);
+        Gemm gA(lt, NA, M, K, CUDA_R_8F_E4M3, CUDA_R_32F, wsA, xs);
+        Gemm gB(lt, NB, M, K, CUDA_R_8F_E4M3, CUDA_R_32F, wsB, xs);
+        auto v0 = [&] {
+            xquant();
+            gF.run(lt, wqF, xq, yf, nullptr);
+            gdn_row_split2<<<dim3(grid(NF), M), 256>>>(yf, ya, yb, NA, NB);
+        };
+        auto v1 = [&] {
+            xquant(); gA.run(lt, wq1, xq, ya, nullptr);
+            xquant(); gB.run(lt, wq1 + long(NA) * K, xq, yb, nullptr);
+        };
+        auto l3 = [&] {
+            xquant(); gA.run(lt, wq1, xq, ya, nullptr);
+            gB.run(lt, wq1 + long(NA) * K, xq, yb, nullptr);
+        };
+        const float t0 = tm.ms(v0, iters), t1 = tm.ms(v1, iters), t3 = tm.ms(l3, iters);
+        std::printf("%6d | %8.4f %8.4f %8.4f | %8.2f %8.2f %8.2f | %+8.2f %+8.2f\n", M, t0, t1, t3,
+                    30 * t0, 30 * t1, 30 * t3, 30 * (t1 - t0), 30 * (t3 - t0));
+    }
+    // Numerics at M=2048: V0 / V1 against an FP64 reference of the unquantized product.
+    {
+        const int M = MMAX;
+        double* ref = nullptr;
+        CK(cudaMalloc(&ref, sizeof(double) * M * NF));
+        refGemm<<<dim3(grid(NF), M), 256>>>(x, wf, ref, M, NF, K);
+        const long xe = long(M) * K;
+        amax_f32<<<grid(xe), CUBLAS_FP8_LOCAL>>>(x, amax, xe);
+        scale_from_amax<<<1, 1>>>(amax, xs, xs + 1);
+        cast_f32_to_e4m3<<<grid(xe), CUBLAS_FP8_LOCAL>>>(x, xq, xs + 1, xe);
+        Gemm gF(lt, NF, M, K, CUDA_R_8F_E4M3, CUDA_R_32F, wsF, xs);
+        Gemm gA(lt, NA, M, K, CUDA_R_8F_E4M3, CUDA_R_32F, wsA, xs);
+        Gemm gB(lt, NB, M, K, CUDA_R_8F_E4M3, CUDA_R_32F, wsB, xs);
+        gF.run(lt, wqF, xq, yf, nullptr);
+        gdn_row_split2<<<dim3(grid(NF), M), 256>>>(yf, ya, yb, NA, NB);
+        std::vector<float> v0a(long(M) * NA), v0b(long(M) * NB), v1a(v0a.size()), v1b(v0b.size());
+        CK(cudaMemcpy(v0a.data(), ya, sizeof(float) * v0a.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(v0b.data(), yb, sizeof(float) * v0b.size(), cudaMemcpyDeviceToHost));
+        gA.run(lt, wq1, xq, ya, nullptr);
+        gB.run(lt, wq1 + long(NA) * K, xq, yb, nullptr);
+        CK(cudaMemcpy(v1a.data(), ya, sizeof(float) * v1a.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(v1b.data(), yb, sizeof(float) * v1b.size(), cudaMemcpyDeviceToHost));
+        std::vector<double> r(long(M) * NF);
+        CK(cudaMemcpy(r.data(), ref, sizeof(double) * r.size(), cudaMemcpyDeviceToHost));
+        auto err = [&](const std::vector<float>& y, int off, int n, const char* tag) {
+            double se = 0, sr = 0, mx = 0;
+            for (long i = 0; i < long(M) * n; ++i) {
+                const double rv = r[(i / n) * NF + off + i % n];
+                const double d = double(y[i]) - rv;
+                se += d * d; sr += rv * rv; mx = std::max(mx, std::fabs(d));
+            }
+            std::printf("[gdnpaths] %-6s rel-RMS err vs FP64 %.4e  max abs %.4e\n", tag, std::sqrt(se / sr), mx);
+        };
+        err(v0a, 0, NA, "V0 qkv"); err(v1a, 0, NA, "V1 qkv");
+        err(v0b, NA, NB, "V0 z");  err(v1b, NA, NB, "V1 z");
+        CK(cudaFree(ref));
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -137,6 +265,9 @@ int main(int argc, char** argv) {
     const int iters = argc > 2 ? std::atoi(argv[2]) : 20;
     const int managedMode = argc > 3 ? std::atoi(argv[3]) : 0;
     const bool managed = managedMode != 0;
+    if (argc > 4 && std::strcmp(argv[4], "gdnpaths") == 0) {
+        return gdnPaths(iters);
+    }
     // qwen3.6-35B-A3B: d_model 2048; GDN 30 layers (hK 16, hV 32, S 128): qkvz = 2*2048+4096 | 4096,
     // ba = 32 | 32, out 4096->2048; full attention 10 layers (16 q heads x 256, gate doubles q;
     // 2 kv heads x 256), o 4096->2048.

@@ -119,6 +119,10 @@ Qwen3_5Backend::Qwen3_5Backend(const model::LlmConfig&       config,
     if (const char* pfb = std::getenv("MIMIRMIND_GDN_PROJ_FUSE_BATCH")) {
         _gdnProjFuseBatch = (pfb[0] == '1' && pfb[1] == '\0');
     }
+    // 5.21.27 (L4): prefill-sized forwards skip the batched fuse (see header).
+    if (const char* sm = std::getenv("MIMIRMIND_GDN_PROJ_SPLIT_MINROWS")) {
+        _gdnProjSplitMinRows = static_cast<std::size_t>(std::strtoul(sm, nullptr, 10));
+    }
     // 5.27.11.1: the fused GDN input projection (one per-tensor E4M3 scale across
     // the concatenated qkvz/ba tensor) is NOT bit-identical to the single-session
     // separate-GEMM path. For qwen4_exp this ~0.25% delta flips the greedy argmax
