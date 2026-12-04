@@ -3,6 +3,31 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — 5.21.26 device-only alloc DEPLOYED to GB10 prod (bin 8d0d3e8c, profile flag)
+
+kolibri1 prod model set (kolibri1 + rerank + embed + laya), same binary, A / A2 = prod profile,
+B = profile with `MIMIRMIND_DEVICE_ALLOC` apply:true (the deploy path, not the env override):
+
+| kolibri1 | A / A2 | B | delta |
+|---|---|---|---|
+| TTFT 4k / 8k / 16k | 6.39-6.39 / 12.63-12.65 / 26.10-26.08 s | 6.02 / 11.92 / 24.67 s | -6 % each |
+| conc 4x4k / 8x4k / 2x16k aggregate prefill | 603-603 / 604-603 / 581-581 tok/s | 639 / 640 / 614 | +6 % |
+| 16k under 4 decoders: TTFT / decode ITL in burst | 27.5-27.1 s / 934-925 ms | 25.7 s / 885 ms | -6 % / -5 % |
+
+- Pegenaut prompt check 106/120 in A, B and A2; `--cmp` A->B 0 regressions, A->A2 0 regressions.
+- Needle / follow-up / tool call OK in all runs; 0 illegal access, 0 segfault.
+- embed + rerank outputs identical in A, B, A2.
+- kolibri1 greedy is not reproducible even across two identical servers (A==A2 8/12, within one
+  server 6/12); A==B 6/12 is inside that noise.
+- Smaller gain than qwen3.6 (-15 %): kolibri1 prefill (~600 tok/s) is dominated by other stages.
+
+Deploy 18:15: `build-cudnn/mimirmind` 4ca94ed6 -> 8d0d3e8c (perf-src = HEAD 03daac0, adds 5.21.23 +
+inactive profiler sections + 5.21.26), ptx replaced (161 -> 159 files, the two missing were unused by
+the running set), `configs/hw/007898c7ed2e02b2/probe-result.json` with the flag. Log shows
+`profile applied: device-only scratch/KV alloc -> on`. Post-deploy: needle/follow-up/tool OK, TTFT 4k
+6.39 -> 6.02 s, health 200. Rollback: `build-cudnn/mimirmind.prodbak_52126`, `ptx.prodbak_52126`,
+`probe-result.json.prodbak_52126` (or set the flag to apply:false).
+
 ## 2026-12-04 — Device-only scratch / KV allocation on GB10 (5.21.26) — A/B, qwen3.6
 
 **Change:** `core::gpu::ScopedDeviceOnlyAlloc` marks kernel-only allocations (paged-KV pool, the large

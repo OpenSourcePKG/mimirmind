@@ -87,6 +87,13 @@
       "serving": true,
       "since": "6b2653d",
       "effect": "5.18.9 register-staged (m2reg) batched-decode grouped MoE-GEMM: activations in registers (no shared mem / no __syncthreads), decode tileM capped to 2. BIT-IDENTICAL to the shared m4 core; live A/B +8.0% conc64 decode (211.8->228.7 tok/s). Backend+GpuOps getenv-owned -> applied via setenv before the backend ctor (explicit env wins). Revertible to apply:false."
+    },
+    "MIMIRMIND_DEVICE_ALLOC": {
+      "value": 1,
+      "apply": true,
+      "default_on": false,
+      "serving": true,
+      "effect": "5.21.26 kernel-only buffers (paged-KV pool, large BlockBuffers activation scratch, backend grow scratch) in cudaMalloc instead of cudaMallocManaged. Managed costs 1.3-1.8x per streaming kernel on GB10 and the fresh KV pool paid first-touch faults (attn.kvwrite 30.5->0.5 ms per chunk). qwen3.6 A/B 2026-12-04: TTFT -13/-15/-15% at 4k/8k/16k, conc prefill +14..18%, 16k under 4 decoders -20%, decode +2..3%; greedy A==B 12/12 BIT-IDENTICAL. Applied via GpuOps::setDeviceOnlyAlloc (explicit env wins). Revertible to apply:false."
     }
   },
   "matmul": {
