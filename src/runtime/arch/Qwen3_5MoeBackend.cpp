@@ -1611,6 +1611,7 @@ void Qwen3_5MoeBackend::runFullAttentionBlockBatched(
                    static_cast<const float*>(attnNorm.usmPtr), s, normBuf,
                    /*isAttn=*/true);
 
+    _ops.profileSection("attn.qkv");   // prefill sub-split (DECODE_PROFILE only)
     // --- Q(+gate) / K / V projections (M = nRow) ---------------------
     {
         compute::UnorderedScope u{_ops};
@@ -1622,6 +1623,7 @@ void Qwen3_5MoeBackend::runFullAttentionBlockBatched(
                          normBuf, nRow, vProj, mmScratch);
     }
 
+    _ops.profileSection("attn.qknorm");   // prefill sub-split (DECODE_PROFILE only)
     _ops.splitHeadPairAsync(qGateFused, qBuf, gateBuf, nRow, nHeads, head_dim);
 
     // --- QK-norm (per-head RMS over head_dim) ------------------------
@@ -1639,6 +1641,7 @@ void Qwen3_5MoeBackend::runFullAttentionBlockBatched(
     // V normalisation here; without it V enters attention un-normalised and
     // the whole full-attention output is off by V's per-head 1/rms factor.
     _ops.rmsNormNoWeightAsync(vProj, nRow * nKvHeads, head_dim, eps, vProj);
+    _ops.profileSection("attn.rope");   // prefill sub-split (DECODE_PROFILE only)
 
     // --- IMRoPE on Q and K (per-seq startPos, one token per seq) ------
     // writeOffsetStride MUST be 0 here: the batched mrope writes at
@@ -1665,6 +1668,7 @@ void Qwen3_5MoeBackend::runFullAttentionBlockBatched(
     // --- scatter this step's K/V into the paged pool -----------------
     // Device path (graph-capturable) when the device index arrays are provided;
     // otherwise the per-seq host loop (host-computed slot address).
+    _ops.profileSection("attn.kvwrite");   // prefill sub-split (DECODE_PROFILE only)
     if (ctx.writeBlockIdDev != nullptr && ctx.writeSlotDev != nullptr) {
         // Per-ROW scatter (nRow tokens); for ragged prefill writeBlockId/Slot are
         // per-token [nRow]. Decode nRow==nSeq (unchanged).
@@ -2133,6 +2137,7 @@ void Qwen3_5MoeBackend::runGdnProjections(std::size_t blockIdx,
             _gmm.matmulAsync(betaW.type, _gdnBaW[blockIdx].as<float>(),
                              2 * hV, d_model, normBuf, nRow, baOut, mmScratch);
         }
+        _ops.profileSection("gdn.rsplit");   // prefill sub-split (DECODE_PROFILE only)
         _ops.gdnRowSplit2Async(qkvzOut, qkvMixed, zBuf, nRow, convDim, valueDim);
         _ops.gdnRowSplit2Async(baOut, betaBuf, alphaBuf, nRow, hV, hV);
     } else {
@@ -2218,6 +2223,7 @@ void Qwen3_5MoeBackend::runLinearBlockBatched(
                    static_cast<const float*>(attnNorm.usmPtr), s, normBuf,
                    /*isAttn=*/true);
 
+    _ops.profileSection("gdn.gemm");   // prefill sub-split (DECODE_PROFILE only)
     // --- projections (M = nRow; fused proj is nSeq==1-only => decode) -
     // GDN-Inc 1: at nSeq==1 decode, fuse qkv+gate -> qkvz and beta+alpha -> ba
     // into ONE fp8 GEMV each (vLLM in_proj_qkvz / in_proj_ba). The fused BF16
@@ -2270,9 +2276,11 @@ void Qwen3_5MoeBackend::runLinearBlockBatched(
         _ops.siluMulAsync(zBuf, qBuf, nRow * valueDim);
     }
 
+    _ops.profileSection("gdn.outgemm");   // prefill sub-split (DECODE_PROFILE only)
     // --- output projection ssm_out -----------------------------------
     _gmm.matmulAsync(ssmOutW.type, ssmOutW.usmPtr, d_model, valueDim,
                      gatedOut, nRow, projOut, mmScratch);
+    _ops.profileSection("gdn.post");   // prefill sub-split (DECODE_PROFILE only)
     blockResidualAdd(blockIdx, x, projOut, nRow, s, /*isAttn=*/true);  // 5.27 I-9a seam
 
     // --- post-attn norm -> batched MoE -> FFN residual ---------------
