@@ -3,6 +3,25 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — kolibri1 ragged slab fold (5.34.36) — MEASURED, not deployed
+
+**Model:** kolibri1 (`config.serve.json` + `prod_kolibri_cap16.env`, MAXBATCH 16), perf-src build
+with febba16 (A/B by env `MIMIRMIND_SLAB_RAGGED`). Prod bin c64acef4 unchanged, restored after
+window 13 (`backup-gdnaudit/gdn_window13.sh`, logs `trace13_K_{base,ragged}.log`).
+
+| load (GB10) | base | ragged fold |
+|---|---|---|
+| 4 dec + 1x16k: decode gap max | 33.3 / 34.6 s | 1.09 / 1.10 s |
+| 4 dec + 1x16k: prompt TTFT | 33.4 / 34.6 s | 36.0 / 35.9 s (+4..8%) |
+| 4 dec + 2x4x8k: wall / gap max | 126.2 / 66.3 s | 133.2 / 1.12 s |
+| 8 dec + 3x4x2k: wall / gap max | 45.3 / 16.2 s | 50.3 / 1.28 s |
+| conc16 x 2k (no decoders) wall | 59.9 s | 59.4 s |
+| conc1 x 16k TTFT | 30.5 s | 30.4 s |
+
+Gap p50 during a prefill is ~1.0 s (one fold step = 512-token chunk + decode rows); before, decoders
+emitted nothing until the prompt finished. Needle/follow-up/forced tool call correct in both.
+Default ON in code for backends with runBlockRagged; deploy needs a prod rebuild + go.
+
 ## 2026-12-04 — Fold + separate cuDNN Q/KV buckets (5.21.21 / 5.21.22) — MEASURED, not deployed
 
 **Model:** qwen3.6 (`config.serve.qwen.bak.json` + `prod_qwen.env`, MAXBATCH 16), perf-src
