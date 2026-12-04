@@ -1325,6 +1325,10 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
     }
     std::vector<std::vector<std::int32_t>>       prompts(R);
     std::vector<std::shared_ptr<ServingRequest>> reqs(R);
+    // Warm-slot / cross-slot resumes (prefillStart > 0) need the checkpoint
+    // restore + tail-only prefill of prefillSlotAdmitted; the whole-prompt
+    // batched forward below would recompute them from position 0.
+    std::vector<bool> resume(R, false);
     {
         std::lock_guard<std::mutex> lk(_mtx);
         for (std::size_t k = 0; k < R; ++k) {
@@ -1332,6 +1336,7 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
             if (_slots[slot].occupied) {
                 prompts[k] = _slots[slot].prompt;   // copy: read outside the lock
                 reqs[k]    = _slots[slot].req;
+                resume[k]  = _slots[slot].prefillStart > 0;
             }
         }
     }
@@ -1370,9 +1375,10 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
         if (reqs[k] == nullptr || prompts[k].empty()) { ++k; continue; }
 
         const std::size_t Lk = prompts[k].size();
-        if (Lk > _prefillMaxRows) {
-            // Oversized prompt: fall back to the single-slot chunked prefill,
-            // which internally chunks to _prefillChunk-sized forwards.
+        if (Lk > _prefillMaxRows || resume[k]) {
+            // Oversized prompt or warm/cross-slot resume: single-slot chunked
+            // prefill (chunks to _prefillChunk-sized forwards, resumes from
+            // prefillStart and captures the interior checkpoints).
             prefillSlotAdmitted(run[k]);
             ++k;
             continue;
@@ -1381,13 +1387,11 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
         // Grow a contiguous batch [k, j) within the token budget.
         std::size_t j = k, tokBudget = 0;
         std::vector<std::span<const std::int32_t>> chunks;
-        std::vector<std::size_t>                   startPos;
         while (j < R && reqs[j] != nullptr && !prompts[j].empty()) {
             const std::size_t Lj = prompts[j].size();
-            if (Lj > _prefillMaxRows) break;                 // handled alone above
+            if (Lj > _prefillMaxRows || resume[j]) break;    // handled alone above
             if (tokBudget + Lj > _prefillMaxRows) break;     // budget full
-            chunks.emplace_back(prompts[j].data(), Lj);
-            startPos.push_back(0);                            // whole prompt, pos 0
+            chunks.emplace_back(prompts[j].data(), Lj);   // whole prompt from pos 0
             tokBudget += Lj;
             ++j;
         }
@@ -1397,12 +1401,76 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
         std::vector<TokenLogprobs> lps(N);   // 8.19.14 (opt-in per slot)
         bool ok = true;
         const auto tb0 = std::chrono::steady_clock::now();
+        // Warm-slot reuse needs the SSM state at a position <= the follow-up's
+        // LCP. One whole-prompt forward only yields the state at promptLen,
+        // which a follow-up never matches (its generation-prompt suffix
+        // diverges a few tokens before L), so each prompt longer than
+        // 2*kWarmTail is split once at D = L - kWarmTail: one ragged forward
+        // over [0,D) of every slot, SSM checkpoint at D, then one over [D,L)
+        // with checkpoint at L. GB10 qwen3.6 7k prompt: splitting at every C
+        // boundary cost +18% cold TTFT, at the deepest C boundary +12%; the
+        // short tail forward is the cheap one. Without a warm-slot consumer it
+        // stays one forward per batch.
+        constexpr std::size_t kWarmTail = 64;
+        const bool splitTail = _warmSlot && _prefillChunk > 0;
+        std::vector<std::size_t> done(N, 0);
+        std::size_t rounds = 0;
         try {
-            _engine.prefillSlotsBatched(run[k], chunks, startPos,
-                                        /*produceToken=*/true, firstTok, &lps);
+            for (bool any = true; any;) {
+                any = false;
+                std::size_t b = 0;
+                while (b < N) {
+                    if (done[b] >= chunks[b].size()) { ++b; continue; }
+                    std::size_t e = b;
+                    std::vector<std::span<const std::int32_t>> rc;
+                    std::vector<std::size_t>                   rp;
+                    std::vector<std::size_t>                   resetFirst;
+                    {
+                        std::lock_guard<std::mutex> lk(_mtx);
+                        for (; e < N && done[e] < chunks[e].size(); ++e) {
+                            const std::size_t L = chunks[e].size();
+                            const std::size_t D =
+                                (splitTail && L > 2 * kWarmTail) ? L - kWarmTail : 0;
+                            const std::size_t t =
+                                (done[e] == 0 && D > 0) ? D : L - done[e];
+                            rc.push_back(chunks[e].subspan(done[e], t));
+                            rp.push_back(done[e]);
+                            Slot& sl = _slots[run[k + e]];
+                            if (done[e] + t < L) {
+                                sl.samplingDirty = true;   // this row's draw is discarded
+                            } else if (sl.samplingDirty) {
+                                resetFirst.push_back(run[k + e]);
+                            }
+                        }
+                    }
+                    for (std::size_t si : resetFirst) {
+                        resetSlotSampling(si);
+                    }
+                    const std::size_t n = e - b;
+                    std::vector<std::int32_t>  tok(n, -1);
+                    std::vector<TokenLogprobs> lp(n);
+                    _engine.prefillSlotsBatched(run[k + b], rc, rp,
+                                                /*produceToken=*/true, tok, &lp);
+                    for (std::size_t x = 0; x < n; ++x) {
+                        const std::size_t q = b + x;
+                        done[q] += rc[x].size();
+                        if (done[q] == chunks[q].size()) {
+                            firstTok[q] = tok[x];
+                            lps[q]      = std::move(lp[x]);
+                        }
+                        if (splitTail) {
+                            _engine.captureSlotSsmCkpt(run[k + q], done[q]);
+                        }
+                    }
+                    ++rounds;
+                    any = true;
+                    b   = e;
+                }
+            }
             if (_prefillTrace) {
-                MM_LOG_INFO("serving", "prefill-trace batched first={} n={} tok={} ms={:.1f}",
-                            run[k], N, tokBudget, msSince(tb0));
+                MM_LOG_INFO("serving",
+                            "prefill-trace batched first={} n={} tok={} forwards={} ms={:.1f}",
+                            run[k], N, tokBudget, rounds, msSince(tb0));
             }
         } catch (const std::exception& ex) {
             ok = false;
