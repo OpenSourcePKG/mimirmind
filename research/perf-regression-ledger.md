@@ -3,7 +3,7 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
-## 2026-12-04 — kolibri1 ragged slab fold (5.34.36) — MEASURED, not deployed
+## 2026-12-04 — kolibri1 ragged slab fold (5.34.36) — DEPLOYED
 
 **Model:** kolibri1 (`config.serve.json` + `prod_kolibri_cap16.env`, MAXBATCH 16), perf-src build
 with febba16 (A/B by env `MIMIRMIND_SLAB_RAGGED`). Prod bin c64acef4 unchanged, restored after
@@ -21,6 +21,15 @@ window 13 (`backup-gdnaudit/gdn_window13.sh`, logs `trace13_K_{base,ragged}.log`
 Gap p50 during a prefill is ~1.0 s (one fold step = 512-token chunk + decode rows); before, decoders
 emitted nothing until the prompt finished. Needle/follow-up/forced tool call correct in both.
 Default ON in code for backends with runBlockRagged; deploy needs a prod rebuild + go.
+
+**DEPLOYED 2026-12-04 01:39** (user go): prod bin 4ca94ed6 (perf-src, febba16 + 5.21.15-22),
+`ssm_conv1d_batched.ptx` swapped; config 92903cd9 unchanged. Rollback:
+`build-cudnn/mimirmind.prodbak_53436` (c64acef4) + `build-cudnn/ptx.prodbak_53436`.
+Deploy log `backup-53436/deploy.log`: probe 10/10 identical, decode conc1 34.1 -> 33.7 tok/s,
+conc8 66.1 -> 67.4 tok/s, pgcheck 108/122 both (0 regressions), fold 4 dec + 16k gap max 1.03 s,
+illegal=0, restarts=0. Forced tool call (tool_rep.py, 10 tries): 9/10 without decoders, 8/10 with
+decoders; the misses are kolibri emitting a malformed tool format (`<name>…</name>` + think) and
+occur without the fold too.
 
 ## 2026-12-04 — Fold + separate cuDNN Q/KV buckets (5.21.21 / 5.21.22) — MEASURED, not deployed
 
