@@ -4274,7 +4274,13 @@ bool GpuOps::pagedPrefillAttentionCudnnAsync(
     if (!_cudnnSdpa) {
         _cudnnSdpa = std::make_unique<CudnnSdpaPrefill>();
         _cudnnSdpa->setMaxSeqLen(static_cast<int>(_cudnnPrefillSmax));
+        if (_pimpl->_profOn) {
+            _cudnnSdpa->setProfileHook(
+                [](void* u, const char* n) { static_cast<GpuOps*>(u)->profileSection(n); },
+                this);
+        }
     }
+    profileSection("attn.sync");
     // startPos lives on device; read the small [numSeqs] array back once.
     std::vector<std::int32_t> startPos(numSeqs);
     if (cudaMemcpyAsync(startPos.data(), startPosDev,
@@ -4319,6 +4325,7 @@ bool GpuOps::pagedPrefillAttentionCudnnAsync(
             g.setValue(6, toInt32(blockSize,  "gather blockSize"));
             g.launch(_ctx.stream(), grid, 1, 1, kGthr, 1, 1);
         };
+        profileSection("attn.kvgather");
         gather(keyCache, kScratch);
         gather(valueCache, vScratch);
 

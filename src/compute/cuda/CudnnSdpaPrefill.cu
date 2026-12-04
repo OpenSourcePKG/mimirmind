@@ -216,6 +216,7 @@ bool CudnnSdpaPrefill::runF32Causal(void* stream,
         const int tpb = 256; const std::size_t blocks = (n + tpb - 1) / tpb;
         castF32ToBf16<<<(unsigned)blocks, tpb, 0, s>>>(in, o, n);
     };
+    prof("attn.cast");
     launchCastTo(q, I.dQ, nQ);      // only the valid rows; rest is stale-but-finite (masked)
     launchCastTo(k, I.dK, nKV);
     launchCastTo(v, I.dV, nKV);
@@ -232,12 +233,14 @@ bool CudnnSdpaPrefill::runF32Causal(void* stream,
         !Impl::grow(reinterpret_cast<char*&>(I.dWs), I.wsCap, (std::size_t)cg->workspaceBytes))
         return false;
 
+    prof("attn.cudnn");
     if (cudnnSetStream(I.handle, s) != CUDNN_STATUS_SUCCESS) return false;
     std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*> pack = {
         {cg->Q, I.dQ}, {cg->K, I.dK}, {cg->V, I.dV}, {cg->O, I.dO},
         {cg->seqQ, I.dSeqQ}, {cg->seqKV, I.dSeqKV}};
     if (cg->graph->execute(I.handle, pack, I.dWs).is_bad()) return false;
 
+    prof("attn.cast");
     const int tpb = 256; const std::size_t blocks = (nQ + tpb - 1) / tpb;
     castBf16ToF32<<<(unsigned)blocks, tpb, 0, s>>>(I.dO, out, nQ);   // valid O rows only
     return true;

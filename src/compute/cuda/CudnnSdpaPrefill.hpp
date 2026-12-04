@@ -49,7 +49,16 @@ public:
     /// current cap are ignored (never shrink an already-built graph budget).
     void setMaxSeqLen(int smax);
 
+    /// Optional profiler hook (MIMIRMIND_DECODE_PROFILE only): called with a
+    /// section name before the input casts, the cuDNN execute and the output
+    /// cast, so the self-profiler can split the attention cost. nullptr = off.
+    using ProfileHook = void (*)(void* user, const char* section);
+    void setProfileHook(ProfileHook fn, void* user) { _hook = fn; _hookUser = user; }
+
 private:
+    ProfileHook _hook{nullptr};
+    void*       _hookUser{nullptr};
+    void prof(const char* section) const { if (_hook) _hook(_hookUser, section); }
     struct Impl;
     Impl* _impl;
 };
