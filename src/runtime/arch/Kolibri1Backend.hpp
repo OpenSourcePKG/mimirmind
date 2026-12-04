@@ -76,6 +76,14 @@ public:
                          BlockBuffers&             buffers,
                          bool                      diag) override;
 
+    /// 5.34.36: ragged slab forward — decode rows and prefill chunks of
+    /// several slots in one block forward (see ArchBackend::runBlockRagged).
+    void runBlockRagged(std::size_t                  blockIdx,
+                        float*                       x,
+                        std::span<KvCache* const>    caches,
+                        std::span<const std::size_t> seqT,
+                        BlockBuffers&                buffers) override;
+
     [[nodiscard]] std::vector<std::size_t> kvDimPerLayer() const override;
 
     [[nodiscard]] std::pair<std::size_t, std::size_t>

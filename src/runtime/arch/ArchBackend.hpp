@@ -83,6 +83,10 @@ struct ArchCapabilities {
     /// paths run it under ScopedExactBf16, so the FP8 / cuBLAS-BF16 opt-ins
     /// cannot round it (Kolibri-1; the reference computes the head in f32).
     bool lmHeadExact = false;
+    /// `runBlockRagged` is implemented: one block forward over several slab
+    /// slots with per-slot row counts (decode rows and prefill chunks in the
+    /// same forward). Enables the 5.34.36 fold on the slab substrate.
+    bool supportsRaggedSlab = false;
 };
 
 /**
@@ -133,6 +137,25 @@ public:
         throw std::runtime_error(
             "runBlockBatched: synchronized batched decode not supported by "
             "this architecture backend");
+    }
+
+    /// 5.34.36 — ragged block forward on the slab substrate. `x` holds
+    /// sum(seqT) rows, slot s owning the contiguous rows
+    /// [sum(seqT[0..s)), +seqT[s]); each slot appends its rows at its own
+    /// cache length (decode rows have seqT 1, a prefill chunk seqT T).
+    /// Position-independent matmuls and the MoE run once over all rows,
+    /// attention per slot. The caller commits each cache after the whole
+    /// block chain. Default throws — `capabilities().supportsRaggedSlab`
+    /// reports availability.
+    virtual void runBlockRagged(std::size_t                  blockIdx,
+                                float*                       x,
+                                std::span<KvCache* const>    caches,
+                                std::span<const std::size_t> seqT,
+                                BlockBuffers&                buffers) {
+        (void)blockIdx; (void)x; (void)caches; (void)seqT; (void)buffers;
+        throw std::runtime_error(
+            "runBlockRagged: ragged slab forward not supported by this "
+            "architecture backend");
     }
 
     /// The backend's load-time-stable capability flags (8.30.8). Computed

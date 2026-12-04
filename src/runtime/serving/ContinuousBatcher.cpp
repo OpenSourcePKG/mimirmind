@@ -102,15 +102,26 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
         _mixedBatchPrefill = false;
         _mixedStep         = false;
     }
+    // 5.34.36: the slab substrate (Kolibri-1) exposes its ragged forward only
+    // for the fold below. The in-band mixed step and the eager multi-slot
+    // batched prefill stay off there unless explicitly requested by env.
+    const bool slab = _engine.servingSlabSubstrate();
+    if (slab && std::getenv("MIMIRMIND_MIXED_STEP") == nullptr) {
+        _mixedStep = false;
+    }
+    if (slab && std::getenv("MIMIRMIND_PREFILL_MIXED_BATCH") == nullptr) {
+        _mixedBatchPrefill = false;
+    }
     // 5.21.21 — decode-interleaved eager prefill (see header). Needs chunked
     // prefill; the budget defaults to one chunk. DEFAULT ON exactly where the
     // fold (decode rows inside the prefill forward) is available: the ragged
     // multi-slot substrate (prefillMaxRows > 0) with ragged prefill legal for the
-    // arch (qwen4_exp forces mixed/batched prefill off above). Elsewhere (e.g.
-    // kolibri1) the separate-decode-step variant costs +43-50% burst wall, so
-    // it stays opt-in there. MIMIRMIND_PREFILL_INTERLEAVE=0/1 overrides.
+    // arch (qwen4_exp forces mixed/batched prefill off above), which includes
+    // the kolibri1 slab since 5.34.36. Without a fold the separate-decode-step
+    // variant costs +43-50% burst wall (measured on kolibri1), so it stays
+    // opt-in there. MIMIRMIND_PREFILL_INTERLEAVE=0/1 overrides.
     const bool foldCapable =
-        _prefillMaxRows > 0 && (_mixedStep || _mixedBatchPrefill);
+        _prefillMaxRows > 0 && (_mixedStep || _mixedBatchPrefill || slab);
     _prefillInterleave = foldCapable;
     if (const char* il = std::getenv("MIMIRMIND_PREFILL_INTERLEAVE")) {
         _prefillInterleave = (il[0] == '1' && il[1] == '\0');
@@ -120,8 +131,10 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
     }
     _interleaveTokens = _prefillChunk;
     _prefillTrace = std::getenv("MIMIRMIND_PREFILL_TRACE") != nullptr;
-    // Fold needs the ragged multi-slot forward (prefillMaxRows > 0: Qwen paged
-    // substrate). Without it (kolibri1, L0) the separate decode step remains.
+    // Fold needs the ragged multi-slot forward (prefillMaxRows > 0: the Qwen
+    // paged substrate, or the slab substrate (MIMIRMIND_SLAB_RAGGED, default on) on a
+    // backend with runBlockRagged, 5.34.36). Without it the separate decode
+    // step remains.
     _interleaveFold = _prefillInterleave && foldCapable;
     if (const char* fo = std::getenv("MIMIRMIND_PREFILL_INTERLEAVE_FOLD")) {
         if (fo[0] == '0' && fo[1] == '\0') _interleaveFold = false;

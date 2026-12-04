@@ -237,4 +237,126 @@ void SlabDecodeStepper::step(std::span<const std::int32_t>        tokens,
     }
 }
 
+void SlabDecodeStepper::prefillRagged(
+        std::size_t                                    firstSlot,
+        std::span<const std::span<const std::int32_t>> chunks,
+        std::span<const std::size_t>                   startPositions,
+        BlockBuffers&                                  sb,
+        bool                                           produceToken,
+        std::span<std::int32_t>                        outFirstTok,
+        SlotSampling&                                  sampling,
+        std::vector<runtime::TokenLogprobs>*           outLp) {
+    const std::size_t N = chunks.size();
+    if (N == 0) {
+        return;
+    }
+    if (!_backend.capabilities().supportsRaggedSlab) {
+        throw std::runtime_error(
+            "SlabDecodeStepper::prefillRagged: backend has no ragged slab forward");
+    }
+    if (startPositions.size() != N || outFirstTok.size() != N) {
+        throw std::invalid_argument("SlabDecodeStepper::prefillRagged: span length mismatch");
+    }
+    if (firstSlot + N > _capacity) {
+        throw std::out_of_range("SlabDecodeStepper::prefillRagged: slot run out of range");
+    }
+
+    _raggedTok.clear();
+    _raggedT.assign(N, 0);
+    _raggedCaches.assign(N, nullptr);
+    for (std::size_t s = 0; s < N; ++s) {
+        const std::size_t T = chunks[s].size();
+        if (T == 0) {
+            throw std::invalid_argument("SlabDecodeStepper::prefillRagged: empty chunk");
+        }
+        const std::size_t slot = firstSlot + s;
+        if (startPositions[s] == 0) {
+            _slab.resetSlot(slot);
+        }
+        KvCache& cache = _slab.slot(slot);
+        if (cache.length() != startPositions[s]) {
+            throw std::runtime_error(
+                "SlabDecodeStepper::prefillRagged: slot " + std::to_string(slot) +
+                " start " + std::to_string(startPositions[s]) +
+                " != slab length " + std::to_string(cache.length()));
+        }
+        if (cache.length() + T > cache.maxSeq()) {
+            throw std::out_of_range(
+                "SlabDecodeStepper::prefillRagged: chunk overflows slab context cap");
+        }
+        _raggedT[s]      = T;
+        _raggedCaches[s] = &cache;
+        _raggedTok.insert(_raggedTok.end(), chunks[s].begin(), chunks[s].end());
+    }
+    const std::size_t R = _raggedTok.size();
+    if (R > _maxPrefillT) {
+        throw std::invalid_argument(
+            "SlabDecodeStepper::prefillRagged: " + std::to_string(R) +
+            " rows > maxPrefillT " + std::to_string(_maxPrefillT));
+    }
+
+    float* const xBufP = _xBufP.as<float>();
+    const std::span<const std::int32_t> tok{_raggedTok.data(), R};
+    compute::embeddingLookup(_w.tokEmb->type, _w.tokEmb->usmPtr,
+                             _dims.dModel, _dims.vocabEmb, tok, xBufP);
+    if (_dims.scaleEmbedding) {
+        _ops.mulScalarAsync(xBufP, _embedScale, R * _dims.dModel);
+    }
+    _backend.prepareForward(tok, xBufP, R);
+
+    // Same per-block drain cadence as prefillSlot for long forwards.
+    constexpr std::size_t kPrefillDrainThreshold = 256;
+    const bool drainPerBlock = R > kPrefillDrainThreshold;
+    const std::span<KvCache* const> caches{_raggedCaches};
+    const std::span<const std::size_t> seqT{_raggedT};
+    for (std::size_t b = 0; b < _dims.blockCount; ++b) {
+        _backend.runBlockRagged(b, xBufP, caches, seqT, sb);
+        _backend.applyResidualSteer(b, xBufP, R);
+        if (drainPerBlock) {
+            _ops.flush();
+        }
+    }
+    for (std::size_t s = 0; s < N; ++s) {
+        _raggedCaches[s]->commit(_raggedT[s]);
+    }
+    _ops.profileStepEnd();
+
+    if (!produceToken) {
+        _ops.flush();
+        for (std::size_t s = 0; s < N; ++s) {
+            outFirstTok[s] = -1;
+        }
+        return;
+    }
+
+    // Final norm of each slot's last row into a compact [N, dModel] buffer,
+    // then one M=N lm_head and one readback.
+    float* const normBuf = _normBuf.as<float>();
+    float* const logits  = _logits.as<float>();
+    std::size_t row = 0;
+    for (std::size_t s = 0; s < N; ++s) {
+        row += _raggedT[s];
+        _ops.rmsNormAsync(xBufP + (row - 1) * _dims.dModel, 1, _dims.dModel,
+                          static_cast<const float*>(_w.outNorm->usmPtr),
+                          _dims.rmsNormEps, normBuf + s * _dims.dModel);
+    }
+    const core::gguf::GgufTensor* lh =
+        (_w.lmHeadNv != nullptr && static_cast<int>(N) <= _lmHeadNvMaxT)
+            ? _w.lmHeadNv : _w.lmHead;
+    {
+        const compute::ScopedExactBf16 exactHead{_gmm, _backend.capabilities().lmHeadExact};
+        _gmm.matmul(lh->type, lh->usmPtr, _dims.vocabLm, _dims.dModel,
+                    normBuf, N, logits, _lmScr.as<float>());
+    }
+    _ops.flush();
+    _ops.readbackToHost(_hostLogits.data(), logits, N * _dims.vocabLm * sizeof(float));
+    for (std::size_t s = 0; s < N; ++s) {
+        runtime::TokenLogprobs* lp =
+            (outLp != nullptr && s < outLp->size()) ? &(*outLp)[s] : nullptr;
+        outFirstTok[s] = sampling.select(
+            firstSlot + s,
+            std::span<float>(_hostLogits.data() + s * _dims.vocabLm, _dims.vocabLm), lp);
+    }
+}
+
 } // namespace mimirmind::runtime::serving

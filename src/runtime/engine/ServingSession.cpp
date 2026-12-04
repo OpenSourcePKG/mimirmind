@@ -461,6 +461,9 @@ struct L0ServingState {
     std::size_t maxBatch{0};
     std::size_t maxContext{0};
     std::size_t prefillChunk{0};
+    // 5.34.36: row budget of one ragged slab forward (prefillChunk + maxBatch:
+    // a full prefill chunk plus one row per slot), 0 = ragged path off.
+    std::size_t raggedRows{0};
 
     std::unique_ptr<serving::KvCacheSlabPool>   slab;
     std::unique_ptr<serving::SlabDecodeStepper> stepper;
@@ -909,6 +912,21 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
         // One prefill forward handles up to prefillChunk prompt tokens; the
         // batcher splits longer prompts into successive appends.
         l0->prefillChunk = std::min<std::size_t>(maxContext, 512);
+        // 5.34.36: ragged slab forward (decode rows + a prefill chunk in one
+        // forward) for backends that implement it. Default ON there (GB10
+        // kolibri1 A/B: decode gap during a 16k prefill 34 s -> 1.1 s, TTFT
+        // +4..8%); MIMIRMIND_SLAB_RAGGED=0 turns it off.
+        {
+            bool ragged = true;
+            if (const char* e = std::getenv("MIMIRMIND_SLAB_RAGGED")) {
+                ragged = (e[0] == '1' && e[1] == '\0');
+            }
+            if (ragged && _e.backend()->capabilities().supportsRaggedSlab) {
+                l0->raggedRows = l0->prefillChunk + maxBatch;
+            }
+        }
+        const std::size_t prefillRowsMax =
+            std::max(l0->prefillChunk, l0->raggedRows);
 
         // Optional blocked-NVFP4 lm_head sibling (loader step 5f-lmhead); the
         // stepper dispatches it only at low batch (MIMIRMIND_LMHEAD_NVFP4).
@@ -935,7 +953,7 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
             *_e.ops(), *_e.backend(), maxBatch, maxContext, kvDtype);
         l0->stepper = std::make_unique<serving::SlabDecodeStepper>(
             *_e.ops(), *_e.gmm(), *_e.backend(), *l0->slab, w, dims,
-            l0->prefillChunk);
+            prefillRowsMax);
 
         const auto [qDimMax, kvDimMax] = _e.backend()->maxQKVDims();
         const bool withFusedQkv =
@@ -949,7 +967,7 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
             qDimMax, kvDimMax, withFusedQkv, withKvFp32Scratch,
             withQGate, withSsm);
         l0->prefillSb = allocBlockBuffers(
-            *_e.ops(), _e.config(), /*maxT=*/l0->prefillChunk, /*maxSeq=*/maxContext,
+            *_e.ops(), _e.config(), /*maxT=*/prefillRowsMax, /*maxSeq=*/maxContext,
             qDimMax, kvDimMax, withFusedQkv, withKvFp32Scratch,
             withQGate, withSsm);
         l0->stepTokens.resize(maxBatch);
@@ -957,8 +975,9 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
 
         MM_LOG_INFO("serving",
                     "L0 slab serving state: maxBatch={} maxContext={} "
-                    "prefillChunk={} (backend '{}')",
-                    maxBatch, maxContext, l0->prefillChunk, _e.backend()->name());
+                    "prefillChunk={} raggedRows={} (backend '{}')",
+                    maxBatch, maxContext, l0->prefillChunk, l0->raggedRows,
+                    _e.backend()->name());
         _l0 = std::move(l0);
         return;
     }
@@ -1449,6 +1468,19 @@ void ServingSession::runVarlenPrefill(
         std::span<std::int32_t>                        outFirstTok,
         std::vector<runtime::TokenLogprobs>*           outLp) {
     namespace cmp = mimirmind::compute;
+    if (_l0 != nullptr) {
+        // 5.34.36: the slab substrate's ragged forward (decode rows + prefill
+        // chunks of contiguous slots in one forward).
+        if (_l0->raggedRows == 0) {
+            throw std::runtime_error("runVarlenPrefill: slab ragged forward not enabled");
+        }
+        if (firstSlot + chunks.size() > _l0->maxBatch) {
+            throw std::runtime_error("runVarlenPrefill: slot run out of range");
+        }
+        _l0->stepper->prefillRagged(firstSlot, chunks, startPositions, *_l0->prefillSb,
+                                    produceToken, outFirstTok, _l0->sampling, outLp);
+        return;
+    }
     if (_state == nullptr) {
         throw std::runtime_error("runVarlenPrefill: ensureServingState not called");
     }
@@ -1826,6 +1858,10 @@ std::int32_t ServingSession::prefillSlot(
     return firstTok;
 }
 
+bool ServingSession::slabSubstrate() const noexcept {
+    return _l0 != nullptr;
+}
+
 std::size_t ServingSession::prefillChunkSize() const noexcept {
     if (_l0 != nullptr) {
         return _l0->prefillChunk;
@@ -1837,6 +1873,9 @@ std::size_t ServingSession::prefillChunkSize() const noexcept {
 }
 
 std::size_t ServingSession::prefillMaxRows() const noexcept {
+    if (_l0 != nullptr) {
+        return _l0->raggedRows;
+    }
     if (_state == nullptr || !_state->chunkedPrefill) {
         return 0;
     }

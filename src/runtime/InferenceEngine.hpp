@@ -707,6 +707,10 @@ public:
     /// prefill is disabled. Valid after `ensureServingState`.
     [[nodiscard]] std::size_t servingPrefillMaxRows() const;
 
+    /// True when serving runs on the slab substrate (no paged pool; Kolibri-1,
+    /// Gemma 4). Valid after `ensureServingState`.
+    [[nodiscard]] bool servingSlabSubstrate() const;
+
     /// M-Cuda.MTP Increment E1 — one batched MTP *verify* forward. `slots`
     /// is a contiguous prefix (slots[s].slot == s, N = slots.size()), each
     /// carrying `depth + 1` verify tokens (token0 + `depth` drafts).

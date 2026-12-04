@@ -3572,6 +3572,10 @@ std::size_t InferenceEngine::servingPrefillMaxRows() const {
                                       : _servingSession->prefillMaxRows();
 }
 
+bool InferenceEngine::servingSlabSubstrate() const {
+    return _servingSession != nullptr && _servingSession->slabSubstrate();
+}
+
 bool InferenceEngine::supportsBatchedDecode() const noexcept {
     return _backend != nullptr && _backend->capabilities().supportsBatchedDecode;
 }

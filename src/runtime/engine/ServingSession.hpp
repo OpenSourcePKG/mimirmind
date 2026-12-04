@@ -97,6 +97,9 @@ public:
                           std::vector<runtime::TokenLogprobs>* outLp = nullptr);
 
     /// See InferenceEngine::servingPrefillChunk.
+    /// True when serving runs on the L0/slab substrate (Kolibri-1, Gemma 4)
+    /// instead of the paged pool. Valid after ensureServingState.
+    [[nodiscard]] bool slabSubstrate() const noexcept;
     [[nodiscard]] std::size_t prefillChunkSize() const noexcept;
 
     /// See InferenceEngine::servingPrefillMaxRows.

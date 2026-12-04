@@ -135,6 +135,30 @@ public:
                 SlotSampling&                 sampling,
                 runtime::TokenLogprobs*       outLp = nullptr);
 
+    /**
+     * 5.34.36 — ONE ragged forward over the contiguous slots
+     * `[firstSlot, firstSlot + chunks.size())`: slot firstSlot+s appends
+     * `chunks[s]` at `startPositions[s]` (a decode row is a 1-token chunk at
+     * its current length, a prefill chunk T tokens). `startPositions[s] == 0`
+     * resets the slab first (a new request, or an unused slot's dummy row);
+     * any other start must equal the slab's current length. Needs
+     * `ArchBackend::capabilities().supportsRaggedSlab`.
+     *
+     * With `produceToken`, selects each slot's next token from its LAST row
+     * through `sampling` into `outFirstTok[s]` (logprobs into `(*outLp)[s]`
+     * when requested); otherwise writes -1. Commits every chunk.
+     * `sb` is caller-owned block scratch sized for `maxT >= sum(chunk sizes)`;
+     * the sum must also be `<= maxPrefillT()`.
+     */
+    void prefillRagged(std::size_t                                    firstSlot,
+                       std::span<const std::span<const std::int32_t>> chunks,
+                       std::span<const std::size_t>                   startPositions,
+                       BlockBuffers&                                  sb,
+                       bool                                           produceToken,
+                       std::span<std::int32_t>                        outFirstTok,
+                       SlotSampling&                                  sampling,
+                       std::vector<runtime::TokenLogprobs>*           outLp = nullptr);
+
     [[nodiscard]] std::size_t capacity()    const noexcept { return _capacity; }
     [[nodiscard]] std::size_t maxPrefillT() const noexcept { return _maxPrefillT; }
 
@@ -158,6 +182,9 @@ private:
     compute::ComputeBuffer _logits;  // [capacity, vocabLm]
     compute::ComputeBuffer _lmScr;   // [max(dModel, vocabLm)]
     compute::ComputeBuffer _xBufP;   // [maxPrefillT, dModel] prefill activations
+    std::vector<std::int32_t>  _raggedTok;    // flattened ragged input tokens
+    std::vector<std::size_t>   _raggedT;      // per-slot row counts
+    std::vector<KvCache*>      _raggedCaches; // per-slot caches
 
     // Host staging.
     std::vector<float>    _hostLogits; // [capacity * vocabLm]
