@@ -3,6 +3,57 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — Like-for-like prefill vs vLLM, 4k/8k/16k (5.21.24) — MEASUREMENT ONLY
+
+**Setup:** same box, same NVFP4 checkpoint, clk 2392-2411 MHz, one client
+(`bench5224/pfx_bench.py`: streaming, usage token counts, deterministic varied prompts, nonce at
+position 0, temp 0, thinking off). Token counts identical on both engines (3993 / 7907 / 16033).
+- **mimirmind** perf-src = HEAD 3d7e7ab + profiler-only sub-sections (no-op without
+  `MIMIRMIND_DECODE_PROFILE`), `prod_qwen.env` + GB10 profile + qwen3.6 overlay (prefillChunk 2048,
+  prefillMaxRows 8192, cuDNN paged prefill, mixedStep, interleaveFold), maxBatch 16, kv fp16.
+- **vLLM** 0.22.1 (nvcr 26.06), `--max-model-len 32768 --max-num-seqs 16 --no-enable-prefix-caching`,
+  defaults otherwise: chunk 2048, MoE = MARLIN W4A16 (vLLM sees no native FP4 on sm121), attention
+  FlashAttention 2, GDN = Triton/FLA, dense linears = ModelOpt FP8 via CUTLASS sm120 blockwise.
+
+| test | mimirmind | vLLM | ratio |
+|---|---|---|---|
+| TTFT 4k (n=5, median, sd) | 1.480 s (0.019) | 0.619 s (0.018) | 2.39x |
+| TTFT 8k (n=5) | 2.755 s (0.27) | 1.224 s (0.013) | 2.25x |
+| TTFT 16k (n=4 clean*) | 6.208 s (0.06) | 2.608 s (0.013) | 2.38x |
+| conc4 x 4k, aggregate prefill tok/s (n=3) | 2975 | 6735 | 2.26x |
+| conc8 x 4k | 2920 | 6740 | 2.31x |
+| conc4 x 8k | 2969 | 6540 | 2.20x |
+| conc2 x 16k | 2755 | 6126 | 2.22x |
+| 16k prefill while 4 streams decode, TTFT | 6.23 / 6.53 s | 2.74 / 2.79 s | 2.3x |
+| decode ITL during that prefill, p50 | 739 / 759 ms | 312 / 313 ms | 2.4x |
+| single-stream decode tok/s (4k ctx) | 17.6 | 74.8 | 4.3x |
+| mean GPU util (nvidia-smi, whole suite) | 91.9 % | 95.1 % | |
+
+\* 16k rep 0 shared the warm-up prompt and was served from the mimirmind prefix cache
+(14336 cached, 0.89 s); excluded. vLLM had APC off.
+
+**Profiler overhead** (`DECODE_PROFILE=1 PROFILE_EVERY=1`, syncs at every section): TTFT +1.6 % (4k),
++2.5 % (16k).
+
+**16k prefill, GPU time by stage (s)** — mimirmind from section profile (cold request), vLLM from a
+torch-profiler kernel trace (2.57 s busy of 2.58 s span):
+
+| stage | mimirmind | vLLM | gap |
+|---|---|---|---|
+| dense projections + norms (GDN in/out, attn qkv/o) | ~1.75 | ~0.55 | ~1.2 |
+| MoE routed GEMMs (gate/up + down) | 1.05 | 0.86 (Marlin) | 0.2 |
+| MoE glue (router, prep, silu, scatter) | 0.83 | ~0.18 | 0.65 |
+| MoE shared expert | 0.52 | ~0.06 | 0.45 |
+| GDN core (conv, split/L2norm, k1, k2) | ~1.0 | 0.51 (FLA) | 0.5 |
+| attention SDPA (cuDNN vs FA2) | 0.57 | 0.29 | 0.28 |
+| attention KV gather + bf16 casts | 0.10 | — | 0.1 |
+| **total** | **~5.85** | **2.57** | **~3.3** |
+
+The ratio is flat from 4k to 16k and across concurrency, so the gap is per-token cost in linear
+stages, not attention or scheduling. KV gather (0.6 %) and the 10 per-forward syncs in the cuDNN
+paged path are not levers. Details:
+Synaipse `research/2026-12-04-prefill-gap-vs-vllm-5-21-24`.
+
 ## 2026-12-04 — Batched cold prefill leaves a warm-slot checkpoint (5.21.23) — MEASURED, not deployed
 
 **Model:** qwen3.6 (`config.serve.qwen.bak.json` + `prod_qwen.env`, MAXBATCH 16), no running decoders.
