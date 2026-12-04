@@ -3,6 +3,31 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — Dense prefill projections + managed-memory tax (5.21.25) — MEASUREMENT ONLY
+
+**Tools:** `tools/densebench` (engine rmsnorm / X-quant / row-split kernels #included, cuBLASLt
+per-tensor FP8 as `GpuMatmul::cublasFp8Matmul`), `tools/kvwritebench` (engine
+`kv_write_tokens_batched_fp16`), new profiler sub-sections `gdn.gemm/rsplit/outgemm/post`,
+`attn.qkv/qknorm/rope/kvwrite`. M = 2048 rows (one prefill chunk), clk 2405 MHz, prod stopped.
+
+| per 2048-row chunk, 40 layers | device (cudaMalloc) | managed (as GpuOps::allocate on GB10) | managed + advise/prefetch |
+|---|---|---|---|
+| X quant (amax + cast, F32 -> E4M3) | 23.7 ms | 40.4 ms | 39.1 ms |
+| FP8 GEMM, F32 out (cuBLASLt default algo) | 42.7 ms | 55.8 ms | 55.8 ms |
+| FP8 GEMM, BF16 out (best algo) | 30.7 ms | 38.4 ms | 37.0 ms |
+| gdn row split (fused qkvz/ba -> consumers) | 26.9 ms | 37.4 ms | 36.5 ms |
+| rmsnorm F32 [2048, 2048], one call | 0.144 ms | 0.214 ms | 0.218 ms |
+
+- FP8 GEMM core reaches 115-160 TFLOP/s on device memory (vLLM's CUTLASS FP8 linears: ~36.7 ms
+  per chunk) — the GEMM kernel is not the gap. cuBLASLt's default algo is already the best.
+- The engine section times match the **managed** column (gdn.gemm 47.2 vs 47.8 predicted, gdn.rsplit
+  37.4 vs 37.3, gdn.outgemm 21.8 vs 23.6, attn.qkv 15.9 vs 16.6 ms per chunk).
+- `attn.kvwrite` ~28 ms per chunk (2.8 ms per layer) in the engine = **first-touch faults** on the
+  11 GiB managed paged-KV pool: fresh pages 1.77 ms vs 0.028 ms touched vs 0.008 ms device per
+  2048-row write. Each new request writes never-touched blocks until the pool has wrapped once, so a
+  freshly started server (all benches above) pays it; steady-state prod pays less.
+- vLLM allocates through the PyTorch caching allocator (cudaMalloc).
+
 ## 2026-12-04 — Like-for-like prefill vs vLLM, 4k/8k/16k (5.21.24) — MEASUREMENT ONLY
 
 **Setup:** same box, same NVFP4 checkpoint, clk 2392-2411 MHz, one client
