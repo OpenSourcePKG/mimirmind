@@ -3,6 +3,76 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — 5.21.27 L4 prefill-only GDN projections without row split (L3 rejected) — alternating A/B
+
+**Threshold (tools/densebench `gdnpaths`, qkvz part, 30 layers, device memory):** fused + `gdn_row_split2`
+(V0) vs 4 GEMMs into the consumer buffers (V1), ms per chunk: M=8 2.25 / 1.97, M=16 2.38 / 3.50,
+M=32 3.17 / 3.44, M=64 3.94 / 2.58, M=256 8.43 / 5.12, M=2048 57.50 / 36.49. V1 wins from M=64 up and
+loses at 16-32 (cuBLASLt kernel choice) -> `_gdnProjSplitMinRows = 64` (`MIMIRMIND_GDN_PROJ_SPLIT_MINROWS`,
+0 = always fuse). Decode batches (<= 16 rows) and the captured decode graphs keep the fuse.
+
+**Numerics (same bench, FP64 reference, z rows given a 4x wider range):** V0 and V1 rel-RMS error
+3.597e-2 for qkv and for z, max abs error identical. E4M3 is a float format, so the shared per-tensor
+scale of the fused tensor costs no precision; the earlier 3/12 greedy difference was rounding noise.
+
+**L4 engine A/B (qwen3.6, device alloc on, order A -> B -> A2 -> B2 -> C -> B3 -> C2, 5 reps each,
+medians; A = `SPLIT_MINROWS=0`, B = L4):**
+
+| | A / A2 | B / B2 / B3 | delta |
+|---|---|---|---|
+| TTFT 4k | 1.214 / 1.216 s | 1.182 / 1.188 / 1.145 s | -3.5 % |
+| TTFT 8k | 2.269 / 2.267 s | 2.177 / 2.173 / 2.162 s | -4.3 % |
+| TTFT 16k | 5.167 / 5.206 s | 4.973 / 5.017 / 5.023 s | -3.5 % |
+| conc 4x4k aggregate prefill | 3407 / 3402 tok/s | 3616 / 3496 / 3562 | +4.5 % |
+| 16k under 4 decoders: TTFT (2 rounds per run) | 4.99-5.44 s, mean 5.27 | 4.83-5.24 s, mean 5.08 | -3.6 % (noisy) |
+| ... decode ITL inside the burst | mean 598 ms | mean 579 ms | -3 % |
+| single decode 4k / 8k / 16k runs | 18.15-18.08 / 15.22-15.25 / 21.23-21.09 | 18.24-18.46 / 15.23-15.39 / 20.92-20.99 | -1..+1 % |
+| parallel decode 4 streams, aggregate | 58.5 / 58.4 tok/s | 58.2 / 57.9 / 58.15 | -0.5 % (noise) |
+
+- The first V0/V1 run's 16k -8 % was server-to-server noise; the alternating runs give -3.5 %.
+- Correctness: own 30-prompt goldset with checkers (facts, math, instructions, code, 4 languages,
+  tool fire / no fire, reasoning, recall from 6k and 14k contexts at 5-85 % depth) 30/30 in every run,
+  A->B 0 degradations and 30/30 identical texts; greedy 12 short prompts A==B 12/12 (below the
+  threshold, so the fused path); needle / follow-up OK; 0 illegal access. The long-context goldset
+  items are the ones that exercise L4.
+- Memory: FP8 weight caches for the separate qkv / z tensors, ~750 MB once on the first prefill;
+  no per-forward allocation.
+
+**L3 (shared X quantisation for qkv + z; beta/alpha are F32 weights on the F32-TC path and never
+quantise X): REJECTED, not committed.** densebench predicted -4.2 ms per chunk (~0.7 %). Engine C / C2
+vs B / B2 / B3: TTFT 4k 1.187 / 1.181 vs 1.145-1.188 s, 8k 2.179 / 2.159 vs 2.162-2.177 s,
+16k 4.983 / 4.902 vs 4.973-5.023 s, conc 3637 / 3573 vs 3496-3616 tok/s — inside the run-to-run
+spread, not measurable end to end. Bit-identical to L4 (greedy B==C 12/12, goldset identical 30/30).
+
+## 2026-12-04 — L3/L4 measurement: GDN projections fused + row split vs 4 GEMMs (5.21.27) — MEASUREMENT ONLY
+
+qwen3.6, device alloc on (5.21.26), same binary 8d0d3e8c. V0 = `GDN_PROJ_FUSE_BATCH=1` (2 wide FP8 GEMMs +
+`gdn_row_split2`, today's default), V1 = `GDN_PROJ_FUSE_BATCH=0` (4 FP8 GEMMs writing straight into the
+consumer buffers, 4 X-quants instead of 2).
+
+| | V0 | V1 | delta |
+|---|---|---|---|
+| TTFT 4k | 1.221 s | 1.157 s | -5 % |
+| TTFT 16k | 5.173 s | 4.743 s | -8 % (see caveat) |
+| conc 4x4k / 2x16k aggregate prefill | 3427 / 3275 tok/s | 3580 / 3241 | +4.5 % / -1 % |
+| 16k under 4 decoders, TTFT | 5.49 / 5.40 s | 5.16 / 4.97 s | -6..-8 % |
+| single-stream decode | 18.2 / 14.7 tok/s | 17.0 / 13.9 | -5..-6 % |
+| profiled per prefill forward (graph builds excluded) | 661.0 ms | 639.6 ms | -3.3 % |
+
+- Profile per forward: gdn.rsplit 27.7 -> 0 ms, gdn.gemm 44.0 -> 66.4 ms (+2 quants and narrower GEMMs),
+  everything else within +-2 ms.
+- Caveat: single 16k TTFT varies up to 6 % between two identically configured fresh servers (5.21.26:
+  A 6.31 s vs A2 5.93 s), and the profiled runs show only 5.13 -> 5.08 s. The robust prefill gain is
+  ~3-5 %; the 16k -8 % needs an alternating A/B to confirm.
+- Decode loses 5-6 % without the fusion (it was built for decode), so L4 belongs on the prefill path only.
+- Greedy V0 vs V1 3/12 (not bit-identical: the fused tensor shares one per-tensor E4M3 scale); needle
+  and follow-up OK, 0 illegal access.
+- L3 estimate on top of V1 (densebench, device): one X-quant instead of 4 per GDN layer saves
+  3 x 0.114 ms x 30 = ~10 ms per forward (~1.5 %); in attention (q/k/v) ~2.3 ms (~0.3 %).
+  BF16 GEMM output: ~12 ms per forward (~1.8 %), but every consumer would have to read BF16.
+- Unrelated finding: the profiler's coarse `attn` bucket includes the one-time cuDNN graph build
+  (one forward with attn = 3.9 s); exclude such forwards when comparing profiles.
+
 ## 2026-12-04 — 5.21.26 device-only alloc DEPLOYED to GB10 prod (bin 8d0d3e8c, profile flag)
 
 kolibri1 prod model set (kolibri1 + rerank + embed + laya), same binary, A / A2 = prod profile,
