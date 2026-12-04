@@ -3,6 +3,24 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — Batched cold prefill leaves a warm-slot checkpoint (5.21.23) — MEASURED, not deployed
+
+**Model:** qwen3.6 (`config.serve.qwen.bak.json` + `prod_qwen.env`, MAXBATCH 16), no running decoders.
+Old = prod bin 4ca94ed6, new = perf-src with the fix. Windows 14-16 (`backup-gdnaudit/gdn_window1{4,5,6}.sh`).
+
+| GB10 | old | split every C | split deepest C | split L-64 (shipped) |
+|---|---|---|---|---|
+| follow-up after 3.6k | 1.25-1.52 s (0 cached) | 0.62 s | 0.60 s | 0.16-0.19 s (3580 cached) |
+| follow-up after 7.3k | 2.39-2.81 s (0 cached) | 0.52 s | 0.50 s | 0.17-0.19 s (7213 cached) |
+| cold 7.3k batched forward | 2.30-2.33 s | 2.72 s (+18%) | 2.60 s (+12%) | – |
+| cold 2.9k batched forward | 0.92 s | – | – | 1.01 s (+9%) |
+| conc16 x 2k wall | 12.2-13.5 s | 13.9-14.9 s | 14.4-14.7 s | 13.5 s |
+| conc4 x 6k wall | 9.3 s | 11.0 s | 10.5 s | 9.9 s |
+
+Follow-ups after >8192-token prompts were already warm (single-slot path). Forced tool call
+(tool_rep.py) on qwen3.6 is unreliable in old AND new (2-5/10 old, 0-4/10 new; JSON lands in
+reasoning) — pre-existing, prod is kolibri1. Deploy only matters once qwen3.6 serves again.
+
 ## 2026-12-04 — kolibri1 ragged slab fold (5.34.36) — DEPLOYED
 
 **Model:** kolibri1 (`config.serve.json` + `prod_kolibri_cap16.env`, MAXBATCH 16), perf-src build
