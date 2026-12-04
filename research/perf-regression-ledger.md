@@ -3,6 +3,28 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-04 — 5.21.27 L4 DEPLOYED on GB10 prod (bin 9915adbf, 21:34) + B1 decode-gate fix
+
+- **Review blocker B1 (fixed, 72a020b):** the split threshold only looked at `nRow`, so a pure
+  decode step with 64+ sequences (`MIMIRMIND_SERVING_MAXBATCH=64`) would also have taken the four
+  GEMMs. The split is now gated on ragged forwards (prefill, mixed step); pure decode keeps the fuse
+  at any batch width. No change for <= 63 slots, so the A/B below stays valid.
+- **Smoke of the fixed binary (qwen3.6, 16 slots):** TTFT 4k 1.205 s, 16k 5.066 s; decode 16 streams
+  219 tok/s aggregate; needle / follow-up OK; goldset 30/30 (2 texts differ from the 27b run,
+  both correct); greedy 4/12 vs the earlier run = the within-server floor (greedy vs greedy2 on
+  one server 3-4/12); 0 illegal.
+- **Deploy (kolibri1 prod set, binary + ptx only, no profile change):** backups
+  `build-cudnn/mimirmind.prodbak_52127` (8d0d3e8c) + `ptx.prodbak_52127`. kolibri1 does not take the
+  GDN path: needle / follow-up / tool OK, TTFT 4k 6.016 s (was 6.017 at the 5.21.26 deploy),
+  embed fingerprint unchanged, health 200, 0 illegal. Pegenaut check pre (old binary) 108/122 ->
+  post 108/122, 0 regressions.
+- **Rollback:** fast `MIMIRMIND_GDN_PROJ_SPLIT_MINROWS=0` in the env file + recreate the container
+  (env is baked at create; `docker start` does not re-read it); full: copy `*.prodbak_52127` back
+  through the builder container (build-cudnn is root-owned).
+- **Not from L4:** qwen3.6 with `prod_qwen.env` as is (64 slots) exhausted the box (123.8 / 124.5 GB
+  used, conc 4x4k ~500 tok/s, 16k-under-decode TTFT 442 s) in the OLD path run A just as in B ->
+  tracked separately as roadmap 5.21.28 (device-only alloc at 64 slots), all qwen windows use 16.
+
 ## 2026-12-04 — 5.21.27 L4 prefill-only GDN projections without row split (L3 rejected) — alternating A/B
 
 **Threshold (tools/densebench `gdnpaths`, qkvz part, 30 layers, device memory):** fused + `gdn_row_split2`
