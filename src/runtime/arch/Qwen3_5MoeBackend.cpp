@@ -2104,7 +2104,8 @@ void Qwen3_5MoeBackend::runGdnProjections(std::size_t blockIdx,
         betaBuf  = baOut;                 // [0, hV)
         alphaBuf = baOut + hV;            // [hV, 2*hV)
     } else if (_gdnProjFuseBatch &&
-               (_gdnProjSplitMinRows == 0 || nRow < _gdnProjSplitMinRows)) {
+               (!ragged || _gdnProjSplitMinRows == 0 ||
+                nRow < _gdnProjSplitMinRows)) {
         // 5.18.10.3: batched (M>1) projection fuse — 2 wide GEMMs into
         // interleaved scratch, then one row-split each back into the compact
         // consumer buffers (conv pack / siluMul / recurrence stay unchanged).
