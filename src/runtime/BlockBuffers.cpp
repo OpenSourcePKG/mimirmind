@@ -2,6 +2,7 @@
 // Copyright 2026 Stefan Werfling
 
 #include "runtime/BlockBuffers.hpp"
+#include "core/gpu/ScopedDeviceOnlyAlloc.hpp"
 
 #include "compute/ComputeOps.hpp"
 #include "core/gpu/AllocCategory.hpp"
@@ -24,6 +25,14 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
                                bool                    perSeqConvInput) {
     // 5.34.35 — per-forward activation scratch, booked as scratch.
     core::gpu::ScopedAllocCategory _sc{core::gpu::AllocCategory::Scratch};
+    // 5.21.26: the large streaming activation buffers are touched by kernels
+    // only, so they may live in plain device memory (MIMIRMIND_DEVICE_ALLOC=1).
+    // Small routing / offset / tile scratch and upOut (the router logits that
+    // cmp::moeTopKRoute reads on the host) stay on ops.allocate.
+    auto dev = [&ops](std::size_t bytes) {
+        core::gpu::ScopedDeviceOnlyAlloc guard{};
+        return ops.allocate(bytes);
+    };
     BlockBuffers b{};
     b.maxT    = maxT;
     b.maxSeq  = maxSeq;
@@ -53,11 +62,11 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
     const std::size_t matmulScratchBytes =
         std::max({b.d_model, b.q_dim, ffScratch}) * sizeof(float);
 
-    b.qBuf          = ops.allocate(qBytes);
-    b.normBuf       = ops.allocate(normBytes);
-    b.attnOut       = ops.allocate(attnOutBytes);
-    b.projOut       = ops.allocate(projOutBytes);
-    b.gateOut       = ops.allocate(gateOutBytes);
+    b.qBuf          = dev(qBytes);
+    b.normBuf       = dev(normBytes);
+    b.attnOut       = dev(attnOutBytes);
+    b.projOut       = dev(projOutBytes);
+    b.gateOut       = dev(gateOutBytes);
     b.upOut         = ops.allocate(upOutBytes);
     b.matmulScratch = ops.allocate(matmulScratchBytes);
     b.scoreScratch  = ops.allocate(scoreScratchBytes);
@@ -71,7 +80,7 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
         // Q + K + V fused output. Widest layer: Q width + two KV widths.
         const std::size_t fusedBytes =
             maxT * (b.q_dim + 2 * b.kv_dim) * sizeof(float);
-        b.qkvFusedScratch = ops.allocate(fusedBytes);
+        b.qkvFusedScratch = dev(fusedBytes);
     }
 
     if (withQGate) {
@@ -79,8 +88,8 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
         // gate. qGateFused holds the 2*q_dim matmul output; gateScratch
         // holds the de-interleaved gate that survives until the
         // post-attention sigmoid multiply.
-        b.qGateFused  = ops.allocate(maxT * 2 * b.q_dim * sizeof(float));
-        b.gateScratch = ops.allocate(maxT *     b.q_dim * sizeof(float));
+        b.qGateFused  = dev(maxT * 2 * b.q_dim * sizeof(float));
+        b.gateScratch = dev(maxT *     b.q_dim * sizeof(float));
     }
 
     if (withSsm) {
@@ -91,7 +100,7 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
         const std::size_t dConv     = config.ssmConvKernel;
         const std::size_t f = sizeof(float);
 
-        b.ssmQkvMixed  = ops.allocate(maxT * convDim * f);
+        b.ssmQkvMixed  = dev(maxT * convDim * f);
         // Single-session prefill concatenates conv_state (d_conv-1 rows) with
         // the T prompt rows of ONE sequence: [(d_conv-1)+maxT, conv_dim]. The
         // batched serving path instead needs a private [d_conv, conv_dim]
@@ -101,12 +110,12 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
         const std::size_t convRows =
             perSeqConvInput ? maxT * (dConv > 0 ? dConv : 1)
                             : (dConv > 0 ? dConv - 1 : 0) + maxT;
-        b.ssmConvInput = ops.allocate(convRows * convDim * f);
-        b.ssmZ         = ops.allocate(maxT * valueDim * f);
-        b.ssmQ         = ops.allocate(maxT * valueDim * f);
-        b.ssmK         = ops.allocate(maxT * valueDim * f);
-        b.ssmV         = ops.allocate(maxT * valueDim * f);
-        b.ssmDeltaOut  = ops.allocate(maxT * valueDim * f);
+        b.ssmConvInput = dev(convRows * convDim * f);
+        b.ssmZ         = dev(maxT * valueDim * f);
+        b.ssmQ         = dev(maxT * valueDim * f);
+        b.ssmK         = dev(maxT * valueDim * f);
+        b.ssmV         = dev(maxT * valueDim * f);
+        b.ssmDeltaOut  = dev(maxT * valueDim * f);
         b.ssmAlpha     = ops.allocate(maxT * hV * f);
         b.ssmBeta      = ops.allocate(maxT * hV * f);
         b.ssmGate      = ops.allocate(maxT * hV * f);
@@ -122,11 +131,11 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
         const std::size_t cChunk     = 64;
         const std::size_t nChunksMax = (maxT + cChunk - 1) / cChunk
                                      + (perSeqConvInput ? 64 : 0);
-        b.ssmGCum = ops.allocate(maxT * hV * f);
-        b.ssmA0   = ops.allocate(nChunksMax * hV * cChunk * cChunk * f);
+        b.ssmGCum = dev(maxT * hV * f);
+        b.ssmA0   = dev(nChunksMax * hV * cChunk * cChunk * f);
         if (perSeqConvInput) {
             const std::size_t S = config.ssmStateSize;
-            b.ssmChunkScratch = ops.allocate(
+            b.ssmChunkScratch = dev(
                 compute::ComputeOps::kGdnChunkFwdWorkers * 7 * cChunk * S * f);
         }
         // The persistent recurrent state (ssmStatePtr / ssmConvStatePtr) is
@@ -142,8 +151,8 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
         // kv_quant_commit_q8_0 to finalise into the cache slot.
         const std::size_t kvFp32Bytes =
             maxT * b.kv_dim * sizeof(float);
-        b.kvKFp32Scratch = ops.allocate(kvFp32Bytes);
-        b.kvVFp32Scratch = ops.allocate(kvFp32Bytes);
+        b.kvKFp32Scratch = dev(kvFp32Bytes);
+        b.kvVFp32Scratch = dev(kvFp32Bytes);
     }
 
     // The FFN-result accumulator feeds the shared post-FFN residual add in the
@@ -154,10 +163,10 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
     // an unallocated buffer (illegal memory access). Cheap ([maxT, d_model]);
     // allocate it unconditionally.
     const std::size_t moeBytes = maxT * b.d_model * sizeof(float);
-    b.moeAccumBuf = ops.allocate(moeBytes);
+    b.moeAccumBuf = dev(moeBytes);
 
     if (config.expertCount > 0) {
-        b.expertOutBuf = ops.allocate(moeBytes);
+        b.expertOutBuf = dev(moeBytes);
 
         // Expert-grouping scratch (M5i.F). Per-block worst-case row
         // count = maxT * expertUsedCount (K_top). Feed-forward per
@@ -167,11 +176,11 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
         const std::size_t nRowsMax  = maxT * config.expertUsedCount;
         const std::size_t xBytes    = nRowsMax * b.d_model   * sizeof(float);
         const std::size_t gateBytes = nRowsMax * ffScratch   * sizeof(float);
-        b.moeXCompact    = ops.allocate(xBytes);
-        b.moeGateCompact = ops.allocate(gateBytes);
-        b.moeUpCompact   = ops.allocate(gateBytes);
-        b.moeW13Compact  = ops.allocate(2 * gateBytes);   // 5.18.8 fused gate+up out
-        b.moeDownCompact = ops.allocate(xBytes);
+        b.moeXCompact    = dev(xBytes);
+        b.moeGateCompact = dev(gateBytes);
+        b.moeUpCompact   = dev(gateBytes);
+        b.moeW13Compact  = dev(2 * gateBytes);   // 5.18.8 fused gate+up out
+        b.moeDownCompact = dev(xBytes);
 
         // Per-token expert-loop DP4A scratch (see BlockBuffers.hpp). Both
         // d_model and ffScratch are guaranteed multiples of 32 by the

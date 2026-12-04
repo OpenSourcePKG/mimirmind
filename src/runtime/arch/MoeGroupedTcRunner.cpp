@@ -2,6 +2,7 @@
 // Copyright 2026 Stefan Werfling
 
 #include "runtime/arch/MoeGroupedTcRunner.hpp"
+#include "core/gpu/ScopedDeviceOnlyAlloc.hpp"
 
 #include "compute/ComputeOps.hpp"
 #include "compute/IMoeGroupedOps.hpp"
@@ -52,7 +53,7 @@ void MoeGroupedTcRunner::run(
     // Per-slot scratch lives in BlockBuffers (concurrent-prefill safe);
     // lazily grown to the current maxPad on first / larger use.
     auto grow = [&](compute::ComputeBuffer& buf, std::size_t bytes) {
-        if (buf.bytes() < bytes) buf = _ops.allocate(bytes);
+        if (buf.bytes() < bytes) { core::gpu::ScopedDeviceOnlyAlloc d{}; buf = _ops.allocate(bytes); }
     };
     grow(s.moeTcPadOffset,   (nExperts + 1) * sizeof(std::int32_t));
     grow(s.moeTcContigToPad, R * sizeof(std::int32_t));

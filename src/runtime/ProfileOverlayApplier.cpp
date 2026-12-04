@@ -114,6 +114,11 @@ void ProfileOverlayApplier::applyKernelSetters(const ProbePicks& picks) {
         MM_LOG_INFO("probe", "  profile applied: cuDNN SDPA prefill -> {}",
                     *picks.applyPrefillCudnn ? "on" : "off");
     }
+    if (picks.applyDeviceAlloc && !_ops.deviceOnlyAllocEnvOverridden()) {
+        _ops.setDeviceOnlyAlloc(*picks.applyDeviceAlloc);
+        MM_LOG_INFO("probe", "  profile applied: device-only scratch/KV alloc -> {}",
+                    *picks.applyDeviceAlloc ? "on" : "off");
+    }
     if (picks.applyF32TcPrefill && !_gmm.f32TcPrefillEnvOverridden()) {
         _gmm.setF32TcPrefill(*picks.applyF32TcPrefill);
         MM_LOG_INFO("probe", "  profile applied: F32-TC prefill -> {}",

@@ -2,6 +2,7 @@
 // Copyright 2026 Stefan Werfling
 
 #include "runtime/arch/Qwen3_5MoeBackend.hpp"
+#include "core/gpu/ScopedDeviceOnlyAlloc.hpp"
 #include "runtime/arch/MoeGroupedTcRunner.hpp"
 
 #include "compute/ComputeMatmul.hpp"
@@ -380,7 +381,7 @@ void Qwen3_5MoeBackend::sharedExpertTcGemm(std::size_t N, std::size_t K,
     // One group padded to a 128-row tile so its SFA sub-tensor is tile-aligned.
     const std::size_t padM = ((M + 127) / 128) * 128;
     auto grow = [&](compute::ComputeBuffer& buf, std::size_t bytes) {
-        if (buf.bytes() < bytes) buf = _ops.allocate(bytes);
+        if (buf.bytes() < bytes) { core::gpu::ScopedDeviceOnlyAlloc d{}; buf = _ops.allocate(bytes); }
     };
     grow(s.shexpTcOffsets,      4 * sizeof(std::int32_t));
     grow(s.shexpTcABank,        padM * (K / 2));
@@ -1737,6 +1738,7 @@ void Qwen3_5MoeBackend::runFullAttentionBlockBatched(
             const std::size_t maxTkvCap = ctx.maxBlocksPerSeq * ctx.pool->blockSize();
             const std::size_t needBytes = 2 * maxTkvCap * kvDim * sizeof(float);
             if (s.cudnnKvScratch.bytes() < needBytes) {
+                core::gpu::ScopedDeviceOnlyAlloc d{};
                 s.cudnnKvScratch = _ops.allocate(needBytes);
             }
             cudnnDone = _ops.pagedPrefillAttentionCudnnAsync(
@@ -2081,7 +2083,7 @@ void Qwen3_5MoeBackend::runGdnProjections(std::size_t blockIdx,
             }
         };
         auto grow = [&](compute::ComputeBuffer& b, std::size_t bytes) {
-            if (b.bytes() < bytes) { b = _ops.allocate(bytes); }
+            if (b.bytes() < bytes) { core::gpu::ScopedDeviceOnlyAlloc d{}; b = _ops.allocate(bytes); }
         };
         buildFused(_gdnQkvzW[blockIdx], qkvW,  gateW);
         buildFused(_gdnBaW[blockIdx],   betaW, alphaW);
@@ -2121,7 +2123,7 @@ void Qwen3_5MoeBackend::runGdnProjections(std::size_t blockIdx,
             }
         };
         auto growB = [&](compute::ComputeBuffer& b, std::size_t bytes) {
-            if (b.bytes() < bytes) { b = _ops.allocate(bytes); }
+            if (b.bytes() < bytes) { core::gpu::ScopedDeviceOnlyAlloc d{}; b = _ops.allocate(bytes); }
         };
         buildFusedB(_gdnQkvzW[blockIdx], qkvW,  gateW);
         buildFusedB(_gdnBaW[blockIdx],   betaW, alphaW);

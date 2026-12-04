@@ -2,6 +2,7 @@
 // Copyright 2026 Stefan Werfling
 
 #include "runtime/serving/PagedKvPool.hpp"
+#include "core/gpu/ScopedDeviceOnlyAlloc.hpp"
 
 #include "compute/ComputeOps.hpp"
 #include "core/gpu/AllocCategory.hpp"
@@ -45,6 +46,8 @@ PagedKvPool::PagedKvPool(compute::ComputeOps& ops,
 
     // 8.16 Stage B: tag the resident paged-KV slab as KvCache.
     core::gpu::ScopedAllocCategory _kc{core::gpu::AllocCategory::KvCache};
+    // 5.21.26: the pool is written and read by kernels only.
+    core::gpu::ScopedDeviceOnlyAlloc _dev{};
     _kOwners.reserve(_numLayers);
     _vOwners.reserve(_numLayers);
     _kPool.reserve(_numLayers);

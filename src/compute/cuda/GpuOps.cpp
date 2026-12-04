@@ -5,6 +5,7 @@
 
 #include "compute/detail/LaunchGuards.hpp"
 
+#include "core/gpu/ScopedDeviceOnlyAlloc.hpp"
 #include "core/gpu/cuda/CudaComputeContext.hpp"
 #include "core/gpu/cuda/CudaKernel.hpp"
 #include "core/ipc/SharedWeightArena.hpp"
@@ -27,6 +28,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -921,6 +923,10 @@ GpuOps::GpuOps(core::cuda::CudaComputeContext& ctx,
 
     // cuDNN 9 SDPA prefill attention (the FMHA-library path that beats the
     // hand-rolled kernels — cuDNN tiles head_dim=256 past the 99 KiB smem wall).
+    if (const char* da = std::getenv("MIMIRMIND_DEVICE_ALLOC")) {
+        _deviceOnlyAlloc       = (da[0] == '1' && da[1] == '\0');
+        _deviceOnlyAllocEnvSet = true;   // env is explicit — the profile must not override
+    }
     if (const char* cd = std::getenv("MIMIRMIND_ATTN_CUDNN")) {
         _prefillCudnnEnabled = (cd[0] != '\0' && !(cd[0] == '0' && cd[1] == '\0'));
         _prefillCudnnEnvSet  = true;   // env is explicit — Layer-2 profile must not override
@@ -1181,10 +1187,38 @@ compute::ComputeBuffer GpuOps::allocate(std::size_t bytes) {
     // physical LPDDR5x on unified silicon, so it is free here. Discrete GPUs
     // keep Device. Device and Managed share the cudaFree deallocate path,
     // so the captureless deleter below stays correct for both.
-    const auto kind = _ctx.cudaContext().cudaDeviceInfo().isIntegrated
+    //
+    // 5.21.26 (MIMIRMIND_DEVICE_ALLOC / per-HW profile): on integrated parts,
+    // an allocation made inside a core::gpu::ScopedDeviceOnlyAlloc guard (KV
+    // pool, per-forward activation scratch — buffers only kernels touch) uses
+    // cudaMalloc. Managed buffers cost 1.3-1.8x per streaming kernel on GB10
+    // and a fresh managed KV pool pays first-touch faults (tools/densebench,
+    // tools/kvwritebench). Everything else stays managed: the host writes
+    // embeddings, block ids and slots and reads logits through those pointers.
+    const bool integrated = _ctx.cudaContext().cudaDeviceInfo().isIntegrated;
+    const bool deviceOnly = _deviceOnlyAlloc && core::gpu::ScopedDeviceOnlyAlloc::active() &&
+        core::gpu::ScopedAllocCategory::current() != core::gpu::AllocCategory::Weights;
+    const auto kind = (integrated && !deviceOnly)
                           ? core::cuda::CudaAllocKind::Managed
                           : core::cuda::CudaAllocKind::Device;
     void* ptr = alloc.allocate(bytes, kind);
+    if (integrated && deviceOnly && ptr != nullptr) {
+        static std::once_flag logged;
+        std::call_once(logged, [] {
+            MM_LOG_INFO("cudagpuops",
+                        "device-only allocation active (5.21.26): KV pool and activation "
+                        "scratch use cudaMalloc on this integrated GPU");
+        });
+        // Managed pages read as zero on first touch; cudaMalloc gives no such
+        // guarantee. Zero once so a device-only buffer starts in the state the
+        // managed one did (allocation time only, never on the forward path).
+        const cudaError_t rc = cudaMemsetAsync(ptr, 0, bytes, _ctx.stream().handle());
+        if (rc != cudaSuccess) {
+            throw std::runtime_error(
+                std::string{"compute::cuda::GpuOps::allocate: cudaMemsetAsync failed: "} +
+                cudaGetErrorString(rc));
+        }
+    }
     return compute::ComputeBuffer{
         ptr,
         bytes,

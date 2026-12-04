@@ -556,6 +556,12 @@ public:
         return _prefillCudnnEnvSet;
     }
 
+    // Layer-2 profile-apply (5.21.26); never overrides MIMIRMIND_DEVICE_ALLOC.
+    void setDeviceOnlyAlloc(bool on) noexcept override { _deviceOnlyAlloc = on; }
+    [[nodiscard]] bool deviceOnlyAllocEnvOverridden() const noexcept override {
+        return _deviceOnlyAllocEnvSet;
+    }
+
     [[nodiscard]] core::config::TriState q8_0ReorderMode() const noexcept override {
         return _q8_0ReorderMode;
     }
@@ -761,6 +767,11 @@ private:
     // Whether the ctor read an explicit MIMIRMIND_ATTN_CUDNN. If so, the
     // Layer-2 per-HW profile must not override it (env = debug override, wins).
     bool                 _prefillCudnnEnvSet{false};
+    // 5.21.26: device-only allocations (ScopedDeviceOnlyAlloc) use cudaMalloc
+    // on integrated GPUs. Off by default; MIMIRMIND_DEVICE_ALLOC or the
+    // per-HW profile turns it on (env wins).
+    bool                 _deviceOnlyAlloc{false};
+    bool                 _deviceOnlyAllocEnvSet{false};
 #if MIMIRMIND_HAVE_CUDNN_SDPA
     std::unique_ptr<CudnnSdpaPrefill> _cudnnSdpa;   // lazily created on first use
     std::size_t _cudnnPrefillSmax{32768};           // max prefill seqlen for the

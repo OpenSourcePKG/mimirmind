@@ -1216,6 +1216,15 @@ public:
         return false;
     }
 
+    /// Layer-2 profile hook (5.21.26): on integrated GPUs, place allocations
+    /// made under core::gpu::ScopedDeviceOnlyAlloc in plain device memory
+    /// instead of managed memory. `…EnvOverridden()` reports an explicit
+    /// MIMIRMIND_DEVICE_ALLOC (env wins). Default no-op / not overridden.
+    virtual void setDeviceOnlyAlloc(bool /*on*/) noexcept {}
+    [[nodiscard]] virtual bool deviceOnlyAllocEnvOverridden() const noexcept {
+        return false;
+    }
+
     [[nodiscard]] virtual core::config::TriState q8_0ReorderMode() const noexcept = 0;
     [[nodiscard]] virtual std::string_view q8_0ReorderModeName() const noexcept = 0;
     [[nodiscard]] virtual std::size_t q8_0ReorderTensorCount() const noexcept = 0;
