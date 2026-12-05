@@ -1025,32 +1025,6 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
     st->blockSize  = 16;
     st->blocksPerSeq =
         (maxContext + st->blockSize - 1) / st->blockSize;
-    // 5.21.29: MIMIRMIND_KV_POOL=shared hands blocks out on demand from one
-    // pool (vLLM-style) instead of reserving maxContext per slot. The pool size
-    // comes from MIMIRMIND_KV_POOL_BLOCKS (debug) or defaults to the static size.
-    const bool sharedKv = [] {
-        const char* e = std::getenv("MIMIRMIND_KV_POOL");
-        return e != nullptr && std::string_view{e} == "shared";
-    }();
-    st->numBlocks = serving::SlotBlockTable::staticPoolBlocks(maxBatch, st->blocksPerSeq);
-    if (sharedKv) {
-        if (const char* nb = std::getenv("MIMIRMIND_KV_POOL_BLOCKS")) {
-            const long v = std::atol(nb);
-            if (v > 1) {
-                st->numBlocks = std::min<std::size_t>(st->numBlocks,
-                                                      static_cast<std::size_t>(v));
-            }
-        }
-    }
-    st->blocks = std::make_unique<serving::SlotBlockTable>(
-        sharedKv ? serving::SlotBlockTable::Mode::Shared
-                 : serving::SlotBlockTable::Mode::Static,
-        maxBatch, st->blocksPerSeq, st->blockSize, st->numBlocks);
-    MM_LOG_INFO("serving",
-                "paged KV pool: {} mode, {} blocks x {} tok ({} full-context slots of "
-                "{} tok; maxBatch={})",
-                sharedKv ? "shared" : "static", st->numBlocks, st->blockSize,
-                (st->numBlocks - 1) / st->blocksPerSeq, maxContext, maxBatch);
 
     st->d_model   = _e.config().embeddingLength;
     st->vocab_lm  = lmHead->dimensions.size() >= 2 ? lmHead->dimensions[1]
@@ -1077,6 +1051,60 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
     const std::size_t nPoolLayers = nFullAttn + (hasMtp ? 1 : 0);
     st->mtp.mtpPoolLayer = hasMtp ? nFullAttn
                               : std::numeric_limits<std::size_t>::max();
+    // 5.21.29: MIMIRMIND_KV_POOL=shared hands blocks out on demand from one
+    // pool (vLLM-style) instead of reserving maxContext per slot. Its size is
+    // the free device memory minus a reserve for everything that grows after
+    // this point (SSM slab, activation scratch, cross-slot prefix store, GDN
+    // checkpoints): MIMIRMIND_KV_POOL_RESERVE_MIB (default 24576). Capped at
+    // the static size; at least one full context. MIMIRMIND_KV_POOL_BLOCKS
+    // sets the block count directly (tests).
+    const bool sharedKv = [] {
+        const char* e = std::getenv("MIMIRMIND_KV_POOL");
+        return e != nullptr && std::string_view{e} == "shared";
+    }();
+    const std::size_t staticBlocks =
+        serving::SlotBlockTable::staticPoolBlocks(maxBatch, st->blocksPerSeq);
+    st->numBlocks = staticBlocks;
+    if (sharedKv) {
+        const KvDtype     kvDt = servingKvDtypeFor(_e);
+        const std::size_t eb   = kvDt == KvDtype::FP8_E4M3 ? 1
+                               : kvDt == KvDtype::FP16     ? 2 : 4;
+        const std::size_t bytesPerBlock =
+            nPoolLayers * 2 * st->blockSize * nKvHeads * headDim * eb;
+        constexpr std::size_t kMiB = std::size_t{1} << 20;
+        std::size_t reserveMib = 24576;
+        if (const char* r = std::getenv("MIMIRMIND_KV_POOL_RESERVE_MIB")) {
+            const long v = std::atol(r);
+            if (v >= 0) reserveMib = static_cast<std::size_t>(v);
+        }
+        const std::size_t ssmBytes =
+            maxBatch * st->blockCount *
+            (_e.config().ssmStateElemsPerLayer() +
+             _e.config().ssmConvStateElemsPerLayer()) * sizeof(float);
+        const std::size_t freeB   = _e.memoryTelemetry().deviceFreeBytes;
+        const std::size_t keepB   = reserveMib * kMiB + ssmBytes;
+        const std::size_t budgetB = freeB > keepB ? freeB - keepB : 0;
+        std::size_t blocks = budgetB / bytesPerBlock + 1;   // + scratch
+        if (const char* nb = std::getenv("MIMIRMIND_KV_POOL_BLOCKS")) {
+            const long v = std::atol(nb);
+            if (v > 1) blocks = static_cast<std::size_t>(v);
+        }
+        st->numBlocks = std::clamp<std::size_t>(blocks, st->blocksPerSeq + 1,
+                                                staticBlocks);
+        MM_LOG_INFO("serving",
+                    "paged KV pool: shared, {} blocks x {} tok = {} MiB ({} full "
+                    "{}-tok contexts; static would be {} MiB for maxBatch={}); "
+                    "device free {} MiB, reserve {} MiB + SSM {} MiB",
+                    st->numBlocks, st->blockSize,
+                    st->numBlocks * bytesPerBlock / kMiB,
+                    (st->numBlocks - 1) / st->blocksPerSeq, maxContext,
+                    staticBlocks * bytesPerBlock / kMiB, maxBatch, freeB / kMiB,
+                    reserveMib, ssmBytes / kMiB);
+    }
+    st->blocks = std::make_unique<serving::SlotBlockTable>(
+        sharedKv ? serving::SlotBlockTable::Mode::Shared
+                 : serving::SlotBlockTable::Mode::Static,
+        maxBatch, st->blocksPerSeq, st->blockSize, st->numBlocks);
     {   // 8.16 Stage B: paged-KV pool + SSM recurrent state = KvCache.
         core::gpu::ScopedAllocCategory _kc{core::gpu::AllocCategory::KvCache};
         st->pool = std::make_unique<serving::PagedKvPool>(
@@ -2564,6 +2592,35 @@ void ServingSession::clearSlotSsmCkpts(std::size_t slot) {
 std::size_t ServingSession::servingKvBytesPerToken() const noexcept {
     return (_l0 != nullptr && _l0->slab != nullptr) ? _l0->slab->bytesPerToken()
                                                     : 0;
+}
+
+bool ServingSession::sharedKvPool() const noexcept {
+    return _state != nullptr && _state->blocks != nullptr && _state->blocks->shared();
+}
+
+bool ServingSession::reserveSlotKv(std::size_t slot, std::size_t nTok) {
+    if (_state == nullptr || _state->blocks == nullptr) {
+        return true;   // slab substrate / no paged pool: nothing to reserve
+    }
+    return _state->blocks->reserve(slot, nTok);
+}
+
+void ServingSession::trimSlotKv(std::size_t slot, std::size_t keepTok) {
+    // Host bookkeeping only: the freed blocks are handed out again by a later
+    // reserve, whose forward is stream-ordered after every queued use of them.
+    if (_state != nullptr && _state->blocks != nullptr) {
+        _state->blocks->trim(slot, keepTok);
+    }
+}
+
+InferenceEngine::ServingKvBlocks ServingSession::kvBlocks() const noexcept {
+    InferenceEngine::ServingKvBlocks b;
+    if (_state != nullptr && _state->blocks != nullptr) {
+        b.freeBlocks   = _state->blocks->freeBlocks();
+        b.usableBlocks = _state->blocks->usableBlocks();
+        b.blockSize    = _state->blocks->blockSize();
+    }
+    return b;
 }
 
 bool ServingSession::releaseServingSlotKv(std::size_t slot) {

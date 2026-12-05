@@ -338,6 +338,18 @@ private:
     /// endSlotKv() must run on EVERY path that ends a request on a slot, next
     /// to releaseXslotPin(), so the budget learns the rows it really wrote.
     void initKvBudget(std::size_t freeBeforeBytes);
+
+    /// 5.21.29 — shared paged KV block pool (InferenceEngine::servingSharedKv).
+    /// reserveSlotKvForAdmit backs [0, need) of `slot` with blocks before a
+    /// request is admitted into it, evicting least-recently-used warm-resident
+    /// slots (other than `slot`) when the pool is short; false = the request
+    /// waits. reclaimIdleKv returns the blocks of idle non-resident slots
+    /// (covers every error / cancel path that drops a slot without retireSlot).
+    /// evictResidentKv turns a warm-resident slot cold and frees its blocks.
+    /// No-ops on the static pool and the slab. Worker thread, `_mtx` held.
+    [[nodiscard]] bool reserveSlotKvForAdmit(std::size_t slot, std::size_t need);
+    void reclaimIdleKv();
+    void evictResidentKv(std::size_t slot);
     [[nodiscard]] std::size_t kvNeed(std::size_t promptLen,
                                      std::size_t maxNew) const noexcept;
     void endSlotKv(Slot& s);
@@ -464,6 +476,11 @@ private:
     // Mutated only on the worker thread under _mtx; budgetTokens() and
     // enabled() are fixed after the ctor, so submit() may read them.
     KvTokenBudget    _kvBudget;
+    // 5.21.29 shared KV pool: enabled flag, usable tokens (submit-time check,
+    // constant after construction) and a once-per-wait log latch.
+    bool             _sharedKv{false};
+    std::size_t      _sharedKvTokens{0};
+    bool             _kvPoolWaitLogged{false};
     bool             _kvWaitLogged{false};
     // 5.21-III MULTI-SLOT — batch newly-admitted slots' prefill into ONE ragged
     // forward (unlike admit-per-iter, this batches the prefill compute itself).

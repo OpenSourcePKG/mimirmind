@@ -3504,6 +3504,24 @@ bool InferenceEngine::releaseServingSlotKv(std::size_t slot) {
            _servingSession->releaseServingSlotKv(slot);
 }
 
+bool InferenceEngine::servingSharedKv() const noexcept {
+    return _servingSession != nullptr && _servingSession->sharedKvPool();
+}
+
+bool InferenceEngine::servingReserveSlotKv(std::size_t slot, std::size_t nTok) {
+    return _servingSession == nullptr || _servingSession->reserveSlotKv(slot, nTok);
+}
+
+void InferenceEngine::servingTrimSlotKv(std::size_t slot, std::size_t keepTok) {
+    if (_servingSession != nullptr) {
+        _servingSession->trimSlotKv(slot, keepTok);
+    }
+}
+
+InferenceEngine::ServingKvBlocks InferenceEngine::servingKvBlocks() const noexcept {
+    return _servingSession != nullptr ? _servingSession->kvBlocks() : ServingKvBlocks{};
+}
+
 // --- 5.28.1.2.b cross-slot GDN prefix sharing (delegating wrappers) --------
 std::uint64_t InferenceEngine::snapshotSlotToPrefixImage(
         std::size_t slot, std::size_t pos, const std::int32_t* tokens) {

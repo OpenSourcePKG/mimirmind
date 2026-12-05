@@ -2280,6 +2280,26 @@ TEST(slotBlockTable_sharedReleaseReturnsBlocksAndResetsRow) {
     EXPECT_TRUE(t.reserve(1, 64));                 // the freed blocks are reusable
 }
 
+TEST(slotBlockTable_trimKeepsPrefixBlocks) {
+    using ::mimirmind::runtime::serving::SlotBlockTable;
+    SlotBlockTable t{SlotBlockTable::Mode::Shared, 2, 8, 16, 9};
+    EXPECT_TRUE(t.reserve(0, 128));               // 8 blocks, pool full
+    const std::uint32_t b0 = t.blockOf(0, 0);
+    const std::uint32_t b1 = t.blockOf(0, 16);
+    (void)t.takeDirtyRanges();
+    t.trim(0, 20);                                // keep blocks 0..1
+    EXPECT_EQ(t.reservedTokens(0), std::size_t{32});
+    EXPECT_EQ(t.freeBlocks(), std::size_t{6});
+    EXPECT_EQ(t.blockOf(0, 0),  b0);
+    EXPECT_EQ(t.blockOf(0, 31), b1);
+    const auto d = t.takeDirtyRanges();
+    EXPECT_EQ(d.size(), std::size_t{1});
+    EXPECT_EQ(d[0].begin, std::size_t{2});
+    EXPECT_EQ(d[0].end,   std::size_t{8});
+    t.trim(0, 64);                                // never grows
+    EXPECT_EQ(t.reservedTokens(0), std::size_t{32});
+}
+
 TEST(slotBlockTable_dirtyRangesCoverOnlyNewEntries) {
     using ::mimirmind::runtime::serving::SlotBlockTable;
     SlotBlockTable t{SlotBlockTable::Mode::Shared, 3, 8, 16, 20};

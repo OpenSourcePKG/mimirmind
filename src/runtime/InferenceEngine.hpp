@@ -673,6 +673,23 @@ public:
     /// returns its backed pages on lazily-backed memory. False if unsupported.
     bool        releaseServingSlotKv(std::size_t slot);
 
+    /// 5.21.29 — shared paged KV block pool (MIMIRMIND_KV_POOL=shared). True
+    /// when the serving pool hands blocks out on demand; then the batcher must
+    /// reserve a slot's blocks before admitting a request into it and give them
+    /// back when the slot goes idle. False for the static pool and the slab.
+    [[nodiscard]] bool servingSharedKv() const noexcept;
+    /// Back positions [0, nTok) of `slot` with blocks (all or nothing). False
+    /// when the pool cannot cover them. Always true on the static pool.
+    [[nodiscard]] bool servingReserveSlotKv(std::size_t slot, std::size_t nTok);
+    /// Keep only the blocks of [0, keepTok) of `slot` (0 = release all).
+    void        servingTrimSlotKv(std::size_t slot, std::size_t keepTok);
+    struct ServingKvBlocks {
+        std::size_t freeBlocks{0};
+        std::size_t usableBlocks{0};
+        std::size_t blockSize{0};
+    };
+    [[nodiscard]] ServingKvBlocks servingKvBlocks() const noexcept;
+
     /// 5.28.1.2.b — CROSS-SLOT GDN prefix sharing (copy-based, cap default OFF via
     /// MIMIRMIND_GDN_XSLOT). Global keyed store so a prefix produced by one slot
     /// can be restored into another (the ring above is same-slot only). Delegates

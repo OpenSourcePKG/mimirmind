@@ -164,6 +164,12 @@ public:
     [[nodiscard]] std::size_t servingKvBytesPerToken() const noexcept;
     bool        releaseServingSlotKv(std::size_t slot);
 
+    /// 5.21.29 — see InferenceEngine::servingSharedKv and friends.
+    [[nodiscard]] bool sharedKvPool() const noexcept;
+    [[nodiscard]] bool reserveSlotKv(std::size_t slot, std::size_t nTok);
+    void               trimSlotKv(std::size_t slot, std::size_t keepTok);
+    [[nodiscard]] InferenceEngine::ServingKvBlocks kvBlocks() const noexcept;
+
     /// 5.28.1.2.b — CROSS-SLOT GDN prefix sharing (copy-based, cap default OFF via
     /// MIMIRMIND_GDN_XSLOT). A global keyed store of {recurrent-only SSM+conv image
     /// + prefix KV rows [0,pos)} lets ANY slot restore a prefix produced by a

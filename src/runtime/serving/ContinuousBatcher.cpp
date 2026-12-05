@@ -57,6 +57,17 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
     const std::size_t freeBeforeKv = _engine.memoryTelemetry().deviceFreeBytes;
     _engine.ensureServingState(maxBatch, maxContext);
     _prefillChunk = _engine.servingPrefillChunk();
+    // 5.21.29 — shared KV block pool: admission reserves blocks per request.
+    _sharedKv = _engine.servingSharedKv();
+    if (_sharedKv) {
+        const auto kb   = _engine.servingKvBlocks();
+        _sharedKvTokens = kb.usableBlocks * kb.blockSize;
+        MM_LOG_INFO("serving",
+                    "shared KV pool: {} tokens for {} slots x {} ctx — admission "
+                    "reserves min(maxContext, prompt + max_tokens) per request and "
+                    "queues when the pool is short", _sharedKvTokens, maxBatch,
+                    maxContext);
+    }
     if (const char* ap = std::getenv("MIMIRMIND_PREFILL_ADMIT_PER_ITER")) {
         const long v = std::strtol(ap, nullptr, 10);
         if (v > 0) _admitPerIter = static_cast<std::size_t>(v);
@@ -389,6 +400,61 @@ void ContinuousBatcher::endSlotKv(Slot& s) {
     _kvBudget.onEnd(idx, std::max(s.pos + 1, s.promptLen));
 }
 
+bool ContinuousBatcher::reserveSlotKvForAdmit(std::size_t slot, std::size_t need) {
+    if (!_sharedKv) {
+        return true;
+    }
+    while (!_engine.servingReserveSlotKv(slot, need)) {
+        // Free the least-recently-used warm-resident slot's blocks and retry.
+        std::size_t   victim = std::numeric_limits<std::size_t>::max();
+        std::uint64_t tick   = std::numeric_limits<std::uint64_t>::max();
+        for (std::size_t i = 0; i < _slots.size(); ++i) {
+            const Slot& o = _slots[i];
+            if (i != slot && !o.occupied && o.resident && o.residentTick < tick) {
+                tick   = o.residentTick;
+                victim = i;
+            }
+        }
+        if (victim == std::numeric_limits<std::size_t>::max()) {
+            if (!_kvPoolWaitLogged) {
+                const auto kb = _engine.servingKvBlocks();
+                MM_LOG_INFO("serving",
+                            "shared KV pool: request waits — needs {} tokens, {} of "
+                            "{} blocks free, {} queued",
+                            need, kb.freeBlocks, kb.usableBlocks, _waiting.size());
+                _kvPoolWaitLogged = true;
+            }
+            return false;
+        }
+        evictResidentKv(victim);
+        MM_LOG_INFO("serving",
+                    "shared KV pool: evicted warm slot {} to make room for {} tokens",
+                    victim, need);
+    }
+    _kvPoolWaitLogged = false;
+    return true;
+}
+
+void ContinuousBatcher::reclaimIdleKv() {
+    if (!_sharedKv) {
+        return;
+    }
+    for (std::size_t i = 0; i < _slots.size(); ++i) {
+        if (!_slots[i].occupied && !_slots[i].resident) {
+            _engine.servingTrimSlotKv(i, 0);
+        }
+    }
+}
+
+void ContinuousBatcher::evictResidentKv(std::size_t slot) {
+    Slot& s = _slots[slot];
+    s.resident = false;
+    s.prompt.clear();
+    s.residentTokens.clear();
+    _engine.clearSlotSsmCkpts(slot);
+    _engine.servingTrimSlotKv(slot, 0);
+}
+
 void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
     // 5.28.1.3 — a request has ended on this slot. Warm retention keeps the slot's
     // KV rows + SSM sub-slab + token history + interior-checkpoint ring alive
@@ -411,11 +477,14 @@ void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
         s.resident     = true;
         s.residentTick = ++_warmTick;
         // Keep s.prompt / residentTokens / KV / SSM / checkpoint ring in place.
+        // 5.21.29: on the shared pool keep only the resident prefix's blocks.
+        _engine.servingTrimSlotKv(slot, s.residentTokens.size());
     } else {
         s.prompt.clear();
         s.residentTokens.clear();
         s.resident = false;
         _engine.clearSlotSsmCkpts(slot);
+        _engine.servingTrimSlotKv(slot, 0);   // 5.21.29: no-op on the static pool
     }
 }
 
@@ -514,6 +583,14 @@ std::shared_ptr<ServingRequest> ContinuousBatcher::submit(
     }
     if (prompt.size() >= _maxContext) {
         req->error = "prompt exceeds serving maxContext";
+        req->done  = true;
+        return req;
+    }
+    if (_sharedKv && kvNeed(prompt.size(), maxNew) > _sharedKvTokens) {
+        req->error = "request needs " +
+                     std::to_string(kvNeed(prompt.size(), maxNew)) +
+                     " KV tokens (prompt + max_tokens), the shared KV pool holds " +
+                     std::to_string(_sharedKvTokens);
         req->done  = true;
         return req;
     }
@@ -1749,6 +1826,7 @@ void ContinuousBatcher::workerLoop() {
             // iteration so a burst does not prefill all slots (serial, batch=1)
             // before any decode step runs — interleaves decode with prefill.
             std::size_t admitted = 0;
+            reclaimIdleKv();   // 5.21.29: idle slots give their blocks back
 
             // 5.28.1.3 — warm-slot pass FIRST: route a continuation back to a
             // resident slot and resume from the largest interior checkpoint <= the
@@ -2063,6 +2141,12 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                         continue;
                     }
                     Slot& s = _slots[ws];
+                    // 5.21.29: the continuation's blocks first (the slot keeps its
+                    // resident prefix); short pool -> it waits for the cold pass.
+                    if (!reserveSlotKvForAdmit(ws, kvNeed(it->prompt.size(), it->maxNew))) {
+                        ++it;
+                        continue;
+                    }
                     // Compute the token-LCP against the resident sequence so we can
                     // prune the diverged tail (checkpoints > LCP are from the
                     // previous request and would be WRONG to reuse next time).
@@ -2124,6 +2208,10 @@ void ContinuousBatcher::admitCrossSlots(std::size_t& admitted,
                     const std::size_t i = pickColdSlot();
                     if (i == std::numeric_limits<std::size_t>::max()) {
                         break;      // no free slot this iteration
+                    }
+                    // 5.21.29: blocks for the whole request before the copy-IN.
+                    if (!reserveSlotKvForAdmit(i, kvNeed(it->prompt.size(), it->maxNew))) {
+                        break;      // shared KV pool short: wait (FIFO)
                     }
                     // Copy the stored SSM+conv+KV[0,xpos) into the chosen slot.
                     // If the entry was evicted between lookup and here, fall back
@@ -2226,6 +2314,12 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                 }
                 if (i == std::numeric_limits<std::size_t>::max()) {
                     break;   // no free slot this iteration
+                }
+                // 5.21.29: shared KV pool — back the whole request (prompt +
+                // max_tokens) before admitting; otherwise it waits (FIFO).
+                if (!reserveSlotKvForAdmit(i, kvNeed(_waiting.front().prompt.size(),
+                                                     _waiting.front().maxNew))) {
+                    break;
                 }
                 Pending p = std::move(_waiting.front());
                 _waiting.pop_front();

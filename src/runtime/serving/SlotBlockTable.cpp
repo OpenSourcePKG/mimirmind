@@ -74,21 +74,22 @@ bool SlotBlockTable::reserve(std::size_t slot, std::size_t nTok) {
     return true;
 }
 
-void SlotBlockTable::release(std::size_t slot) {
+void SlotBlockTable::trim(std::size_t slot, std::size_t nTok) {
     if (slot >= _maxSlots) {
-        throw std::out_of_range{"SlotBlockTable::release: slot out of range"};
+        throw std::out_of_range{"SlotBlockTable::trim: slot out of range"};
     }
-    if (_mode == Mode::Static || _nBlocks[slot] == 0) {
+    const std::size_t keep = blocksFor(nTok);
+    if (_mode == Mode::Static || _nBlocks[slot] <= keep) {
         return;
     }
     std::int32_t* const r = _table.data() + slot * _blocksPerSeq;
     const std::size_t   n = _nBlocks[slot];
-    for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t i = keep; i < n; ++i) {
         _alloc->release(static_cast<std::uint32_t>(r[i]));
         r[i] = static_cast<std::int32_t>(_scratch);
     }
-    _nBlocks[slot] = 0;
-    markDirty(slot, 0, n);
+    _nBlocks[slot] = keep;
+    markDirty(slot, keep, n);
 }
 
 std::size_t SlotBlockTable::reservedTokens(std::size_t slot) const noexcept {

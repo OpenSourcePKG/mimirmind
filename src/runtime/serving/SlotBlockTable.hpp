@@ -73,7 +73,11 @@ public:
 
     /// Shared: return all of the slot's blocks to the pool and point its row at
     /// scratch. Static: no-op.
-    void release(std::size_t slot);
+    void release(std::size_t slot) { trim(slot, 0); }
+
+    /// Shared: keep only the blocks covering positions [0, nTok) and return the
+    /// rest to the pool (a warm-resident slot keeps just its prefix). Static: no-op.
+    void trim(std::size_t slot, std::size_t nTok);
 
     /// Positions [0, reservedTokens) of `slot` are backed by blocks.
     [[nodiscard]] std::size_t reservedTokens(std::size_t slot) const noexcept;
