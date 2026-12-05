@@ -3,6 +3,24 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-05 — 5.21.29.2/.3 shared paged KV block pool (qwen3.6, NOT deployed, default static)
+
+Commits f577341 (block tables) + 584f8b2 (sizing, admission, release). Opt-in
+`MIMIRMIND_KV_POOL=shared`; prod (kolibri1, slab) unaffected. Device-only alloc on.
+
+| run | slots | pool | TTFT 16k | conc 4x4k | pdec 4 | pdec 64 | avail after load |
+|---|---|---|---|---|---|---|---|
+| S16 static | 16 | 11.3 GiB | 4.92 s | 3504 tok/s | 58.1 | – | 41.8 GB |
+| H16 shared | 16 | 11.3 GiB | 4.77 s | 3618 tok/s | 58.3 | – | 41.8 GB |
+| H64 shared | 64 | 37.5 GiB (53 ctx) | 4.90 s | 3316 tok/s | 31.7 | 431 | 8.9 GB |
+| W64 shared 6000 blk | 64 | 2.1 GiB | – | 3503 tok/s | 61.7 | 438 | 44.8 GB |
+
+- Greedy S16 == H16 12/12 (and 5.21.29.2: static / shared / 12000-block / control all 12/12).
+- Goldset 30/30 in every run; 0 illegal / 0 exhausted.
+- Small pool: warm slots evicted (48-70), 8 x 16k concurrent queued (waits=1), all finished.
+- 64-slot decode slower (pdec 4: 32-62 vs 58, noisy) = separate 5.21.30, not the pool.
+- Static 64 slots (5.21.28) left 4.7 GB available; shared leaves 8.9 GB at the 24 GiB reserve.
+
 ## 2026-12-04 — 5.21.27 L4 DEPLOYED on GB10 prod (bin 9915adbf, 21:34) + B1 decode-gate fix
 
 - **Review blocker B1 (fixed, 72a020b):** the split threshold only looked at `nRow`, so a pure
