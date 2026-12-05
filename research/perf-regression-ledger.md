@@ -3,6 +3,19 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-05 — 5.21.29.5/.8 64-slot shared-pool endurance (qwen3.6, NOT deployed)
+
+8 rounds of mixed load (pdec 64, conc 16x4k / 8x16k / 32x2k, mixed, needle) per run.
+
+| run | pool | ckpt rings | MemAvailable min | pdec 64 | goldset |
+|---|---|---|---|---|---|
+| before .8 (fixed 24 GiB reserve) | 37.5 GiB / 53 ctx | 8/slot (up to ~32 GiB) | 0.67 GB | 395-436 | 30/30 |
+| after .8 (f5691a7, reserve from caps) | 30.4 GiB / 43 ctx | 2/slot (8 GiB budget) | 8.42 GB | 404-437 | 30/30 |
+
+- Perf unchanged; warm mixed TTFT 0.8 s; 0 waits / exhausted / illegal.
+- After .8 MemAvailable still drifts ~0.35 GB/round while the cross-slot store fills toward its 16 GiB cap (reserved in the pool sizing).
+- 4-8 "request queue full" per run at round boundaries = bench artifact (maxInflight 64).
+
 ## 2026-12-05 — 5.21.29.2/.3 shared paged KV block pool (qwen3.6, NOT deployed, default static)
 
 Commits f577341 (block tables) + 584f8b2 (sizing, admission, release). Opt-in
