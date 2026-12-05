@@ -108,6 +108,9 @@ struct SlotSsmCheckpointRing {
     };
     std::vector<Ring>            slots;         // [maxBatch]
     static constexpr std::size_t kMaxPerSlot = 8;  // ~8*63MiB/slot cap (recurrent-only)
+    // 5.21.29.8: effective depth, set once from the global checkpoint budget
+    // (MIMIRMIND_GDN_CKPT_MAX_MIB) so maxBatch x depth x image stays bounded.
+    std::size_t maxPerSlot{kMaxPerSlot};
 
     void capture(std::size_t slot, std::size_t pos, std::size_t maxBatch,
                  std::size_t blockCount, SsmState& ssm, compute::ComputeOps& ops,
@@ -129,7 +132,7 @@ struct SlotSsmCheckpointRing {
         // Reuse an evicted buffer when the ring is full (drop the smallest pos),
         // else allocate.
         compute::ComputeBuffer sBuf, cBuf;
-        if (ring.pos.size() >= kMaxPerSlot) {
+        if (ring.pos.size() >= maxPerSlot) {
             sBuf = std::move(ring.state.front());
             cBuf = std::move(ring.conv.front());
             ring.pos.erase(ring.pos.begin());
@@ -1051,13 +1054,60 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
     const std::size_t nPoolLayers = nFullAttn + (hasMtp ? 1 : 0);
     st->mtp.mtpPoolLayer = hasMtp ? nFullAttn
                               : std::numeric_limits<std::size_t>::max();
+    // 5.28.1.2.b cross-slot store settings, read here because the shared KV
+    // pool below reserves the store's byte cap (the store is built further down).
+    bool hasRecurrent = false;
+    std::size_t nRecurrent = 0;
+    for (std::size_t L = 0; L < st->blockCount; ++L) {
+        if (_e.config().isRecurrentLayer(L)) { hasRecurrent = true; ++nRecurrent; }
+    }
+    bool xslotOn = hasRecurrent;
+    if (const char* xs = std::getenv("MIMIRMIND_GDN_XSLOT")) {
+        xslotOn = (std::atol(xs) > 0) && hasRecurrent;
+    }
+    // Byte budget: the entry cap alone does not bound memory, because an
+    // image's KV part grows with its prefix length (64 entries near maxContext
+    // reach tens of GiB). Default 16 GiB keeps the measured RAG working set
+    // (~133 MiB/entry, ~8.5 GiB at 64) fully cached; 0 = unbounded.
+    std::size_t xslotMaxMib = 16384;
+    if (const char* xb = std::getenv("MIMIRMIND_GDN_XSLOT_MAX_MIB")) {
+        const long v = std::atol(xb);
+        if (v >= 0) xslotMaxMib = static_cast<std::size_t>(v);
+    }
+    // 5.21.29.8 — global byte budget of the warm-slot checkpoint rings. Each
+    // checkpoint is one recurrent-only SSM+conv image (~63 MiB on qwen3.6); at
+    // 8 per slot, 64 slots would reach ~32 GiB. The per-slot depth becomes
+    // budget / (maxBatch x image), clamped to [1, 8]: 16 slots keep all 8 at
+    // the default 8192 MiB, 64 slots keep 2 (the deepest ones).
+    constexpr std::size_t kMiB = std::size_t{1} << 20;
+    const std::size_t ckptImageBytes =
+        nRecurrent * (_e.config().ssmStateElemsPerLayer() +
+                      _e.config().ssmConvStateElemsPerLayer()) * sizeof(float);
+    std::size_t ckptBudgetMib = 8192;
+    if (const char* cb = std::getenv("MIMIRMIND_GDN_CKPT_MAX_MIB")) {
+        const long v = std::atol(cb);
+        if (v > 0) ckptBudgetMib = static_cast<std::size_t>(v);
+    }
+    if (ckptImageBytes > 0) {
+        st->ckptRing.maxPerSlot = std::clamp<std::size_t>(
+            ckptBudgetMib * kMiB / (maxBatch * ckptImageBytes), 1,
+            SlotSsmCheckpointRing::kMaxPerSlot);
+        MM_LOG_INFO("serving",
+                    "GDN checkpoint ring: {} per slot x {} slots x {} MiB = {} MiB "
+                    "(budget MIMIRMIND_GDN_CKPT_MAX_MIB={})",
+                    st->ckptRing.maxPerSlot, maxBatch, ckptImageBytes / kMiB,
+                    st->ckptRing.maxPerSlot * maxBatch * ckptImageBytes / kMiB,
+                    ckptBudgetMib);
+    }
+
     // 5.21.29: MIMIRMIND_KV_POOL=shared hands blocks out on demand from one
     // pool (vLLM-style) instead of reserving maxContext per slot. Its size is
-    // the free device memory minus a reserve for everything that grows after
-    // this point (SSM slab, activation scratch, cross-slot prefix store, GDN
-    // checkpoints): MIMIRMIND_KV_POOL_RESERVE_MIB (default 24576). Capped at
-    // the static size; at least one full context. MIMIRMIND_KV_POOL_BLOCKS
-    // sets the block count directly (tests).
+    // the free device memory minus everything that grows after this point:
+    // the SSM slab, the checkpoint rings at their cap, the cross-slot store at
+    // its byte cap (when on) and a headroom for activation scratch / the host
+    // (MIMIRMIND_KV_POOL_RESERVE_MIB, default 8192). Capped at the static
+    // size; at least one full context. MIMIRMIND_KV_POOL_BLOCKS sets the
+    // block count directly (tests).
     const bool sharedKv = [] {
         const char* e = std::getenv("MIMIRMIND_KV_POOL");
         return e != nullptr && std::string_view{e} == "shared";
@@ -1071,8 +1121,7 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
                                : kvDt == KvDtype::FP16     ? 2 : 4;
         const std::size_t bytesPerBlock =
             nPoolLayers * 2 * st->blockSize * nKvHeads * headDim * eb;
-        constexpr std::size_t kMiB = std::size_t{1} << 20;
-        std::size_t reserveMib = 24576;
+        std::size_t reserveMib = 8192;
         if (const char* r = std::getenv("MIMIRMIND_KV_POOL_RESERVE_MIB")) {
             const long v = std::atol(r);
             if (v >= 0) reserveMib = static_cast<std::size_t>(v);
@@ -1081,8 +1130,10 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
             maxBatch * st->blockCount *
             (_e.config().ssmStateElemsPerLayer() +
              _e.config().ssmConvStateElemsPerLayer()) * sizeof(float);
+        const std::size_t ckptCapB = st->ckptRing.maxPerSlot * maxBatch * ckptImageBytes;
+        const std::size_t xslotCapB = xslotOn ? xslotMaxMib * kMiB : 0;
         const std::size_t freeB   = _e.memoryTelemetry().deviceFreeBytes;
-        const std::size_t keepB   = reserveMib * kMiB + ssmBytes;
+        const std::size_t keepB   = reserveMib * kMiB + ssmBytes + ckptCapB + xslotCapB;
         const std::size_t budgetB = freeB > keepB ? freeB - keepB : 0;
         std::size_t blocks = budgetB / bytesPerBlock + 1;   // + scratch
         if (const char* nb = std::getenv("MIMIRMIND_KV_POOL_BLOCKS")) {
@@ -1094,12 +1145,13 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
         MM_LOG_INFO("serving",
                     "paged KV pool: shared, {} blocks x {} tok = {} MiB ({} full "
                     "{}-tok contexts; static would be {} MiB for maxBatch={}); "
-                    "device free {} MiB, reserve {} MiB + SSM {} MiB",
+                    "device free {} MiB, kept: headroom {} MiB + SSM {} MiB + "
+                    "checkpoints {} MiB + cross-slot store {} MiB",
                     st->numBlocks, st->blockSize,
                     st->numBlocks * bytesPerBlock / kMiB,
                     (st->numBlocks - 1) / st->blocksPerSeq, maxContext,
                     staticBlocks * bytesPerBlock / kMiB, maxBatch, freeB / kMiB,
-                    reserveMib, ssmBytes / kMiB);
+                    reserveMib, ssmBytes / kMiB, ckptCapB / kMiB, xslotCapB / kMiB);
     }
     st->blocks = std::make_unique<serving::SlotBlockTable>(
         sharedKv ? serving::SlotBlockTable::Mode::Shared
@@ -1162,14 +1214,7 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
     // 2026-09-21 (correctness bit-exact + memory-bounded soak + RAG ~50% TTFT /
     // hit-rate 29->67%). Opt out via MIMIRMIND_GDN_XSLOT=0. No recurrent layers =>
     // nothing to share, stays off (and the store ops no-op on ssm==nullptr).
-    bool hasRecurrent = false;
-    for (std::size_t L = 0; L < st->blockCount; ++L) {
-        if (_e.config().isRecurrentLayer(L)) { hasRecurrent = true; break; }
-    }
-    st->xstore.xslot = hasRecurrent;
-    if (const char* xs = std::getenv("MIMIRMIND_GDN_XSLOT")) {
-        st->xstore.xslot = (std::atol(xs) > 0) && hasRecurrent;
-    }
+    st->xstore.xslot = xslotOn;   // read above, next to the KV pool sizing
     // Default 64: one entry per distinct RAG prefix (the producer caches only the
     // DEEPEST 512-boundary per prefix, so entries ~= distinct working-set prefixes,
     // not prefixes x boundaries). ~133 MiB/entry -> ~8.5 GiB at 64, trivial on the
@@ -1178,15 +1223,6 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
     if (const char* xm = std::getenv("MIMIRMIND_GDN_XSLOT_MAX")) {
         const long v = std::atol(xm);
         if (v > 0) xslotMax = static_cast<std::size_t>(v);
-    }
-    // Byte budget: the entry cap alone does not bound memory, because an
-    // image's KV part grows with its prefix length (64 entries near maxContext
-    // reach tens of GiB). Default 16 GiB keeps the measured RAG working set
-    // (~133 MiB/entry, ~8.5 GiB at 64) fully cached; 0 = unbounded.
-    std::size_t xslotMaxMib = 16384;
-    if (const char* xb = std::getenv("MIMIRMIND_GDN_XSLOT_MAX_MIB")) {
-        const long v = std::atol(xb);
-        if (v >= 0) xslotMaxMib = static_cast<std::size_t>(v);
     }
     const std::size_t xblk = prefillChunkSize() ? prefillChunkSize() : 512;
     st->xstore.prefixIndex = std::make_unique<GdnPrefixIndex>(
