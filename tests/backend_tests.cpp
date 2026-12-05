@@ -2205,6 +2205,119 @@ TEST(reqSchedKv_preemptedRequestGetsFreshSequenceOnRecompute) {
     EXPECT_EQ(pool.numBlocksUsed(), std::size_t{2});
 }
 
+// -----------------------------------------------------------------------
+// SlotBlockTable — 5.21.29 per-slot block tables (static / shared pool)
+// -----------------------------------------------------------------------
+
+#include "runtime/serving/SlotBlockTable.hpp"
+
+TEST(slotBlockTable_staticIsIdentityWithScratchAtEnd) {
+    using ::mimirmind::runtime::serving::SlotBlockTable;
+    SlotBlockTable t{SlotBlockTable::Mode::Static, 3, 4, 16,
+                     SlotBlockTable::staticPoolBlocks(3, 4)};
+    EXPECT_EQ(t.numBlocks(), std::size_t{13});
+    EXPECT_EQ(t.scratchBlock(), std::uint32_t{12});
+    EXPECT_EQ(t.blockOf(0, 0),  std::uint32_t{0});
+    EXPECT_EQ(t.blockOf(2, 63), std::uint32_t{11});
+    EXPECT_EQ(t.blockOf(1, 17), std::uint32_t{5});
+    EXPECT_TRUE(t.reserve(1, 64));
+    EXPECT_TRUE(!t.reserve(1, 65));
+    EXPECT_EQ(t.hostTable()[7], std::int32_t{7});
+}
+
+TEST(slotBlockTable_staticRejectsSmallPool) {
+    using ::mimirmind::runtime::serving::SlotBlockTable;
+    bool threw = false;
+    try {
+        SlotBlockTable t{SlotBlockTable::Mode::Static, 2, 4, 16, 8};
+        (void)t;
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+}
+
+TEST(slotBlockTable_sharedReserveIsOnDemandAndAllOrNothing) {
+    using ::mimirmind::runtime::serving::SlotBlockTable;
+    SlotBlockTable t{SlotBlockTable::Mode::Shared, 4, 8, 16, 6};   // 5 usable
+    EXPECT_EQ(t.usableBlocks(), std::size_t{5});
+    EXPECT_EQ(t.freeBlocks(),   std::size_t{5});
+    EXPECT_EQ(t.hostTable()[3], static_cast<std::int32_t>(t.scratchBlock()));
+    EXPECT_TRUE(t.reserve(0, 17));                 // 2 blocks
+    EXPECT_EQ(t.reservedTokens(0), std::size_t{32});
+    EXPECT_EQ(t.freeBlocks(), std::size_t{3});
+    EXPECT_TRUE(t.reserve(0, 20));                 // already covered
+    EXPECT_EQ(t.freeBlocks(), std::size_t{3});
+    EXPECT_TRUE(!t.reserve(1, 64));                // needs 4, only 3 free
+    EXPECT_EQ(t.freeBlocks(), std::size_t{3});     // unchanged
+    EXPECT_EQ(t.reservedTokens(1), std::size_t{0});
+    EXPECT_TRUE(t.reserve(1, 48));                 // 3 blocks
+    EXPECT_EQ(t.freeBlocks(), std::size_t{0});
+    EXPECT_TRUE(t.blockOf(0, 0) != t.scratchBlock());
+    EXPECT_TRUE(t.blockOf(0, 16) != t.blockOf(0, 0));
+    bool threw = false;
+    try { (void)t.blockOf(0, 32); } catch (const std::out_of_range&) { threw = true; }
+    EXPECT_TRUE(threw);
+}
+
+TEST(slotBlockTable_sharedReleaseReturnsBlocksAndResetsRow) {
+    using ::mimirmind::runtime::serving::SlotBlockTable;
+    SlotBlockTable t{SlotBlockTable::Mode::Shared, 2, 4, 16, 5};
+    EXPECT_TRUE(t.reserve(0, 64));
+    EXPECT_EQ(t.freeBlocks(), std::size_t{0});
+    (void)t.takeDirtyRanges();
+    t.release(0);
+    EXPECT_EQ(t.freeBlocks(), std::size_t{4});
+    EXPECT_EQ(t.reservedTokens(0), std::size_t{0});
+    for (std::int32_t v : t.row(0)) {
+        EXPECT_EQ(v, static_cast<std::int32_t>(t.scratchBlock()));
+    }
+    const auto d = t.takeDirtyRanges();
+    EXPECT_EQ(d.size(), std::size_t{1});
+    EXPECT_EQ(d[0].begin, std::size_t{0});
+    EXPECT_EQ(d[0].end,   std::size_t{4});
+    EXPECT_TRUE(t.takeDirtyRanges().empty());
+    EXPECT_TRUE(t.reserve(1, 64));                 // the freed blocks are reusable
+}
+
+TEST(slotBlockTable_dirtyRangesCoverOnlyNewEntries) {
+    using ::mimirmind::runtime::serving::SlotBlockTable;
+    SlotBlockTable t{SlotBlockTable::Mode::Shared, 3, 8, 16, 20};
+    EXPECT_EQ(t.takeDirtyRanges().size(), std::size_t{3});   // initial full upload
+    EXPECT_TRUE(t.reserve(2, 16));
+    EXPECT_TRUE(t.reserve(2, 40));
+    const auto d = t.takeDirtyRanges();
+    EXPECT_EQ(d.size(), std::size_t{1});
+    EXPECT_EQ(d[0].begin, std::size_t{16});
+    EXPECT_EQ(d[0].end,   std::size_t{19});
+}
+
+TEST(slotBlockTable_forEachRunMergesConsecutiveBlocks) {
+    using ::mimirmind::runtime::serving::SlotBlockTable;
+    SlotBlockTable st{SlotBlockTable::Mode::Static, 2, 4, 16,
+                      SlotBlockTable::staticPoolBlocks(2, 4)};
+    std::size_t runs = 0, total = 0;
+    st.forEachRun(1, 50, [&](std::size_t lb, std::size_t pb, std::size_t n) {
+        EXPECT_EQ(lb, std::size_t{0});
+        EXPECT_EQ(pb, std::size_t{4});
+        ++runs; total += n;
+    });
+    EXPECT_EQ(runs, std::size_t{1});
+    EXPECT_EQ(total, std::size_t{4});
+
+    SlotBlockTable sh{SlotBlockTable::Mode::Shared, 2, 4, 16, 9};
+    EXPECT_TRUE(sh.reserve(0, 16));
+    EXPECT_TRUE(sh.reserve(1, 16));
+    EXPECT_TRUE(sh.reserve(0, 48));   // slot 0: one block, then two after slot 1's
+    runs = 0; total = 0;
+    sh.forEachRun(0, 48, [&](std::size_t lb, std::size_t pb, std::size_t n) {
+        EXPECT_EQ(sh.blockOf(0, lb * 16), static_cast<std::uint32_t>(pb));
+        ++runs; total += n;
+    });
+    EXPECT_EQ(total, std::size_t{3});
+    EXPECT_EQ(runs, std::size_t{2});
+}
+
 int main() {
     return mm::test::run();
 }

@@ -3561,10 +3561,11 @@ void InferenceEngine::prefillSlotsBatched(
         std::span<const std::size_t>                   startPositions,
         bool                                           produceToken,
         std::span<std::int32_t>                        outFirstTok,
-        std::vector<TokenLogprobs>*                    outLp) {
+        std::vector<TokenLogprobs>*                    outLp,
+        std::span<const std::uint8_t>                  holeRows) {
     servingOrThrow("prefillSlotsBatched")
         .runVarlenPrefill(firstSlot, chunks, startPositions, produceToken,
-                          outFirstTok, outLp);
+                          outFirstTok, outLp, holeRows);
 }
 
 std::size_t InferenceEngine::servingPrefillMaxRows() const {

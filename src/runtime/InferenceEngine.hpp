@@ -577,6 +577,10 @@ public:
         std::int32_t  token{0};
         std::int32_t  pos{0};
         bool          seqStart{false};
+        /// 5.21.29: idle-hole dummy row (no live request in this slot). Its
+        /// K/V goes to the pool's scratch block, never into the slot's blocks
+        /// (they may belong to a warm-resident prefix).
+        bool          hole{false};
     };
 
     /// M-Cuda.MTP Increment E1 — one per-slot descriptor for
@@ -700,7 +704,8 @@ public:
                              std::span<const std::size_t>                   startPositions,
                              bool                                           produceToken,
                              std::span<std::int32_t>                        outFirstTok,
-                             std::vector<TokenLogprobs>* outLp = nullptr);
+                             std::vector<TokenLogprobs>* outLp = nullptr,
+                             std::span<const std::uint8_t> holeRows = {});
 
     /// Per-mixed-forward token budget `nRowMax` (max summed tokens across the
     /// batched slots of one `prefillSlotsBatched` call), or 0 when chunked

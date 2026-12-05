@@ -999,6 +999,7 @@ bool ContinuousBatcher::runFoldStep() {
     };
     std::size_t nActive = 0;
     std::vector<std::vector<std::int32_t>>       chunkStore;
+    std::vector<std::uint8_t>                    holeMask;   // 5.21.29 idle holes
     std::vector<std::span<const std::int32_t>>   chunks;
     std::vector<std::size_t>                     startPos;
     std::vector<std::shared_ptr<ServingRequest>> reqs;
@@ -1026,6 +1027,7 @@ bool ContinuousBatcher::runFoldStep() {
             return false;
         }
         chunkStore.resize(nActive);
+        holeMask.assign(nActive, 0);
         chunks.resize(nActive);
         startPos.assign(nActive, 0);
         reqs.resize(nActive);
@@ -1062,6 +1064,7 @@ bool ContinuousBatcher::runFoldStep() {
             Slot& s = _slots[i];
             if (!s.occupied) {
                 chunkStore[i] = {0};
+                holeMask[i]   = 1;
                 chunks[i]     = std::span<const std::int32_t>(chunkStore[i]);
                 continue;
             }
@@ -1100,7 +1103,7 @@ bool ContinuousBatcher::runFoldStep() {
     const auto tf0 = std::chrono::steady_clock::now();
     try {
         _engine.prefillSlotsBatched(/*firstSlot=*/0, chunks, startPos,
-                                    /*produceToken=*/true, outTok, &lps);
+                                    /*produceToken=*/true, outTok, &lps, holeMask);
     } catch (const std::exception& ex) {
         std::lock_guard<std::mutex> lk(_mtx);
         for (std::size_t i = 0; i < nActive; ++i) {
@@ -1505,6 +1508,7 @@ bool ContinuousBatcher::runMixedStep() {
 
     std::size_t nActive = 0;
     std::vector<std::vector<std::int32_t>>       chunkStore;   // stable token storage
+    std::vector<std::uint8_t>                    holeMask;     // 5.21.29 idle holes
     std::vector<std::span<const std::int32_t>>   chunks;
     std::vector<std::size_t>                     startPos;
     std::vector<std::shared_ptr<ServingRequest>> reqs;
@@ -1521,6 +1525,7 @@ bool ContinuousBatcher::runMixedStep() {
             return false;
         }
         chunkStore.resize(nActive);
+        holeMask.assign(nActive, 0);
         chunks.resize(nActive);
         startPos.assign(nActive, 0);
         reqs.resize(nActive);
@@ -1538,6 +1543,7 @@ bool ContinuousBatcher::runMixedStep() {
             Slot& s = _slots[i];
             if (!s.occupied) {
                 chunkStore[i] = {0};   // hole: dummy 1-token row, result discarded
+                holeMask[i]   = 1;
                 chunks[i]     = std::span<const std::int32_t>(chunkStore[i]);
                 continue;
             }
@@ -1579,7 +1585,7 @@ bool ContinuousBatcher::runMixedStep() {
     std::vector<TokenLogprobs> lps(nActive);   // 8.19.14 (opt-in per slot)
     try {
         _engine.prefillSlotsBatched(/*firstSlot=*/0, chunks, startPos,
-                                    /*produceToken=*/true, outTok, &lps);
+                                    /*produceToken=*/true, outTok, &lps, holeMask);
     } catch (const std::exception& ex) {
         // A forward failure poisons the whole batch — fail every active request.
         std::lock_guard<std::mutex> lk(_mtx);
@@ -1899,7 +1905,7 @@ void ContinuousBatcher::workerLoop() {
                     }
                 } else {
                     // Idle hole inside the prefix: fresh 1-token dummy.
-                    st.token = 0; st.pos = 0; st.seqStart = true;
+                    st.token = 0; st.pos = 0; st.seqStart = true; st.hole = true;
                 }
                 steps[i] = st;
             }

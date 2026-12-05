@@ -19,6 +19,7 @@
 #include "runtime/serving/KvCacheSlabPool.hpp"
 #include "runtime/serving/PagedKvPool.hpp"
 #include "runtime/serving/SlabDecodeStepper.hpp"
+#include "runtime/serving/SlotBlockTable.hpp"
 #include "runtime/serving/SlotSampling.hpp"
 #ifdef MIMIRMIND_HAVE_CUDA
 #include "core/gpu/cuda/CudaGraph.hpp"
@@ -35,6 +36,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -65,6 +67,21 @@ namespace {
 // the legacy MIMIRMIND_SERVING_KV_* env flags, then F32. Config > env > F32.
 [[nodiscard]] KvDtype servingKvDtypeFor(const InferenceEngine& e) noexcept {
     return e.servingKvDtypeOverride().value_or(servingKvDtypeFromEnv());
+}
+
+
+// 5.21.29 — copy the changed block-table entries to the device table. Stream-
+// ordered (uploadHostBytes enqueues on the engine stream), so the following
+// forward sees them and in-flight forwards keep reading the old entries.
+void uploadDirtyBlockTables(compute::ComputeOps&             ops,
+                            serving::SlotBlockTable&         blocks,
+                            compute::ComputeBuffer&          dev) {
+    const auto host = blocks.hostTable();
+    for (const auto& r : blocks.takeDirtyRanges()) {
+        ops.uploadHostBytes(static_cast<std::int32_t*>(dev.get()) + r.begin,
+                            host.data() + r.begin,
+                            (r.end - r.begin) * sizeof(std::int32_t));
+    }
 }
 
 } // namespace
@@ -244,6 +261,9 @@ struct ServingState {
 
     // Persistent device state.
     std::unique_ptr<serving::PagedKvPool> pool;
+    // 5.21.29: slot -> physical block mapping of `pool` (static identity or
+    // shared on-demand pool) + the host copy of blockTablesDev.
+    std::unique_ptr<serving::SlotBlockTable> blocks;
     std::unique_ptr<SsmState>             ssm;
     std::optional<BlockBuffers>           sb;
 
@@ -297,7 +317,6 @@ struct ServingState {
     compute::ComputeBuffer xBufB, normB, logitsB, lmScr;
 
     // Per-iteration host staging.
-    std::vector<std::int32_t>  blockTablesH;  // [maxBatch * blocksPerSeq] static
     std::vector<std::uint32_t> writeBlockId;  // [maxBatch]
     std::vector<std::int32_t>  writeSlot;      // [maxBatch]
     std::vector<std::int32_t>  seqLensH;       // [maxBatch]
@@ -1006,7 +1025,32 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
     st->blockSize  = 16;
     st->blocksPerSeq =
         (maxContext + st->blockSize - 1) / st->blockSize;
-    st->numBlocks  = maxBatch * st->blocksPerSeq;
+    // 5.21.29: MIMIRMIND_KV_POOL=shared hands blocks out on demand from one
+    // pool (vLLM-style) instead of reserving maxContext per slot. The pool size
+    // comes from MIMIRMIND_KV_POOL_BLOCKS (debug) or defaults to the static size.
+    const bool sharedKv = [] {
+        const char* e = std::getenv("MIMIRMIND_KV_POOL");
+        return e != nullptr && std::string_view{e} == "shared";
+    }();
+    st->numBlocks = serving::SlotBlockTable::staticPoolBlocks(maxBatch, st->blocksPerSeq);
+    if (sharedKv) {
+        if (const char* nb = std::getenv("MIMIRMIND_KV_POOL_BLOCKS")) {
+            const long v = std::atol(nb);
+            if (v > 1) {
+                st->numBlocks = std::min<std::size_t>(st->numBlocks,
+                                                      static_cast<std::size_t>(v));
+            }
+        }
+    }
+    st->blocks = std::make_unique<serving::SlotBlockTable>(
+        sharedKv ? serving::SlotBlockTable::Mode::Shared
+                 : serving::SlotBlockTable::Mode::Static,
+        maxBatch, st->blocksPerSeq, st->blockSize, st->numBlocks);
+    MM_LOG_INFO("serving",
+                "paged KV pool: {} mode, {} blocks x {} tok ({} full-context slots of "
+                "{} tok; maxBatch={})",
+                sharedKv ? "shared" : "static", st->numBlocks, st->blockSize,
+                (st->numBlocks - 1) / st->blocksPerSeq, maxContext, maxBatch);
 
     st->d_model   = _e.config().embeddingLength;
     st->vocab_lm  = lmHead->dimensions.size() >= 2 ? lmHead->dimensions[1]
@@ -1073,19 +1117,11 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
     st->expIdxBuf = _e.ops()->allocate(maxBatch * K * sizeof(std::int32_t));
     st->kwBuf     = _e.ops()->allocate(maxBatch * K * sizeof(float));
 
-    // Static per-slot block table: slot s owns physical blocks
-    // [s*blocksPerSeq, (s+1)*blocksPerSeq). Uploaded once.
-    st->blockTablesH.resize(maxBatch * st->blocksPerSeq);
-    for (std::size_t s = 0; s < maxBatch; ++s) {
-        for (std::size_t i = 0; i < st->blocksPerSeq; ++i) {
-            st->blockTablesH[s * st->blocksPerSeq + i] =
-                static_cast<std::int32_t>(s * st->blocksPerSeq + i);
-        }
-    }
+    // 5.21.29: per-slot block tables (row = slot) live in st->blocks; the
+    // device copy is refreshed by uploadDirtyBlockTables before each forward.
     st->blockTablesDev =
-        _e.ops()->allocate(st->blockTablesH.size() * sizeof(std::int32_t));
-    _e.ops()->uploadHostBytes(st->blockTablesDev.get(), st->blockTablesH.data(),
-                             st->blockTablesH.size() * sizeof(std::int32_t));
+        _e.ops()->allocate(st->blocks->hostTable().size() * sizeof(std::int32_t));
+    uploadDirtyBlockTables(*_e.ops(), *st->blocks, st->blockTablesDev);
     st->seqLensDev  = _e.ops()->allocate(maxBatch * sizeof(std::int32_t));
     st->startPosDev = _e.ops()->allocate(maxBatch * sizeof(std::int32_t));
 
@@ -1351,13 +1387,18 @@ void ServingSession::stepServing(
             throw std::runtime_error("stepServing: position exceeds maxContext");
         }
         st.inputTok[i]     = s.token;
-        st.writeBlockId[i] = static_cast<std::uint32_t>(
-            i * st.blocksPerSeq + pos / st.blockSize);
-        st.writeSlot[i]    = static_cast<std::int32_t>(pos % st.blockSize);
+        // 5.21.29: holes write to the scratch block; live rows need their block.
+        if (!s.hole && !st.blocks->reserve(i, pos + 1)) {
+            throw std::runtime_error("stepServing: KV block pool exhausted");
+        }
+        st.writeBlockId[i] = s.hole ? st.blocks->scratchBlock()
+                                    : st.blocks->blockOf(i, pos);
+        st.writeSlot[i]    = s.hole ? 0 : static_cast<std::int32_t>(pos % st.blockSize);
         st.seqLensH[i]     = static_cast<std::int32_t>(pos + 1);
         st.startPosH[i]    = static_cast<std::int32_t>(pos);
         st.isSeqStart[i]   = s.seqStart ? 1U : 0U;
     }
+    uploadDirtyBlockTables(*_e.ops(), *st.blocks, st.blockTablesDev);
     _e.ops()->uploadHostBytes(st.seqLensDev.get(),  st.seqLensH.data(),
                              nSeq * sizeof(std::int32_t));
     _e.ops()->uploadHostBytes(st.startPosDev.get(), st.startPosH.data(),
@@ -1466,7 +1507,8 @@ void ServingSession::runVarlenPrefill(
         std::span<const std::size_t>                   startPositions,
         bool                                           produceToken,
         std::span<std::int32_t>                        outFirstTok,
-        std::vector<runtime::TokenLogprobs>*           outLp) {
+        std::vector<runtime::TokenLogprobs>*           outLp,
+        std::span<const std::uint8_t>                  holeRows) {
     namespace cmp = mimirmind::compute;
     if (_l0 != nullptr) {
         // 5.34.36: the slab substrate's ragged forward (decode rows + prefill
@@ -1521,6 +1563,11 @@ void ServingSession::runVarlenPrefill(
         if (sp + Ts > st.maxContext) {
             throw std::runtime_error("runVarlenPrefill: startPos+T exceeds maxContext");
         }
+        // 5.21.29: holes write to the scratch block; live rows need their blocks.
+        const bool hole = s < holeRows.size() && holeRows[s] != 0;
+        if (!hole && !st.blocks->reserve(physSlot, sp + Ts)) {
+            throw std::runtime_error("runVarlenPrefill: KV block pool exhausted");
+        }
         st.vlSeqTH[s]      = static_cast<std::int32_t>(Ts);
         st.vlSeqOffH[s]    = static_cast<std::int32_t>(tokRun);
         st.vlConvInOffH[s] = static_cast<std::int32_t>(convRun);
@@ -1530,9 +1577,9 @@ void ServingSession::runVarlenPrefill(
             const std::size_t pos = sp + i;
             const std::size_t tk  = tokRun + i;
             st.vlRopePosH[tk]      = static_cast<std::int32_t>(pos);
-            st.vlWriteBlockIdH[tk] = static_cast<std::uint32_t>(
-                physSlot * blocksPerSeq + pos / blockSize);
-            st.vlWriteSlotH[tk]    = static_cast<std::int32_t>(pos % blockSize);
+            st.vlWriteBlockIdH[tk] = hole ? st.blocks->scratchBlock()
+                                          : st.blocks->blockOf(physSlot, pos);
+            st.vlWriteSlotH[tk]    = hole ? 0 : static_cast<std::int32_t>(pos % blockSize);
             st.prefillTokMixedH[tk]= chunks[s][i];
         }
         tokRun  += Ts;
@@ -1544,6 +1591,7 @@ void ServingSession::runVarlenPrefill(
         throw std::runtime_error("runVarlenPrefill: token budget exceeds nRowMax");
     }
 
+    uploadDirtyBlockTables(*_e.ops(), *st.blocks, st.blockTablesDev);
     _e.ops()->uploadHostBytes(st.vlRopePosDev.get(),      st.vlRopePosH.data(),      totalTok * sizeof(std::int32_t));
     _e.ops()->uploadHostBytes(st.vlWriteBlockIdDev.get(), st.vlWriteBlockIdH.data(), totalTok * sizeof(std::uint32_t));
     _e.ops()->uploadHostBytes(st.vlWriteSlotDev.get(),    st.vlWriteSlotH.data(),    totalTok * sizeof(std::int32_t));
@@ -1611,10 +1659,9 @@ void ServingSession::runVarlenPrefill(
                 const std::size_t sp       = startPositions[s];
                 st.hybRowMapH[d]  = st.vlSeqOffH[s];                   // query row in xBuf/qBuf
                 st.hybSeqLensH[d] = static_cast<std::int32_t>(sp + 1); // KV length
-                for (std::size_t b = 0; b < bps; ++b) {
-                    st.hybBlockTablesH[d * bps + b] =
-                        static_cast<std::int32_t>(physSlot * bps + b);
-                }
+                const auto slotRow = st.blocks->row(physSlot);
+                std::copy(slotRow.begin(), slotRow.end(),
+                          st.hybBlockTablesH.begin() + static_cast<std::ptrdiff_t>(d * bps));
                 maxDecLen = std::max(maxDecLen, sp + 1);
                 st.hybSeqTPrefillH[s] = 0;                             // prefill-causal skips it
                 ++d;
@@ -1740,6 +1787,12 @@ std::int32_t ServingSession::prefillSlot(
         return firstTok;
     }
 
+    // 5.21.29: the single-session path below views the slot's KV as one
+    // contiguous run — only true for the static pool.
+    if (st.blocks->shared()) {
+        throw std::runtime_error(
+            "prefillSlot: MIMIRMIND_KV_POOL=shared requires MIMIRMIND_PREFILL_VARLEN=1");
+    }
     const std::size_t d_model  = st.d_model;
     const std::size_t nKvHeads = _e.config().headCountKv;
     const std::size_t headDim  = _e.config().headDim();
@@ -1970,6 +2023,9 @@ ServingSession::verifyForward(
         throw std::runtime_error("stepServingVerify: ensureServingState not called");
     }
     auto& st = *_state;
+    if (st.blocks->shared()) {
+        throw std::runtime_error("verifyForward: MTP / verify paths require MIMIRMIND_KV_POOL=static (5.21.29)");
+    }
     const std::size_t N = slots.size();
     if (N == 0) {
         return 0;
@@ -2252,6 +2308,9 @@ void ServingSession::draftKInto(KvCache& kv, const float* hidden0,
 void ServingSession::mtpSeedBatched(std::size_t nSeq, const float* promptHiddens,
                                     std::span<const std::int32_t> prompt) {
     auto& st = *_state;
+    if (st.blocks->shared()) {
+        throw std::runtime_error("mtpSeedBatched: MTP / verify paths require MIMIRMIND_KV_POOL=static (5.21.29)");
+    }
     const std::size_t d   = st.d_model;
     const std::size_t bps = st.blocksPerSeq;
     const std::size_t bsz = st.blockSize;
@@ -2298,6 +2357,9 @@ void ServingSession::draftBatchRound(
         const std::vector<std::int32_t>&        token0,
         std::vector<std::vector<std::int32_t>>& drafts) {
     auto& st = *_state;
+    if (st.blocks->shared()) {
+        throw std::runtime_error("draftBatchRound: MTP / verify paths require MIMIRMIND_KV_POOL=static (5.21.29)");
+    }
     const std::size_t d     = st.d_model;
     const std::size_t vocab = st.vocab_lm;
     const std::size_t bps   = st.blocksPerSeq;
@@ -2573,29 +2635,35 @@ std::uint64_t ServingSession::snapshotSlotToPrefixImage(
             ++r;
         }
     }
-    // --- KV rows [0,pos) copy-OUT. Slot s owns physical blocks
-    // [s*blocksPerSeq, ...) contiguously, so positions [0,pos) are a single
-    // contiguous element run per full-attention layer (excl. the MTP pool layer).
+    // --- KV rows [0,pos) copy-OUT, one copy per run of physically
+    // consecutive blocks (static pool: a single run; 5.21.29 shared pool: the
+    // slot's block list). pos is block-aligned (multiple of the 512-token
+    // chunk), so whole blocks are copied. Excludes the MTP pool layer.
     const std::size_t nFullAttn =
         (st.mtp.mtpPoolLayer == std::numeric_limits<std::size_t>::max())
             ? st.pool->numLayers() : st.mtp.mtpPoolLayer;
     const std::size_t slotElems = st.pool->slotElems();
     const std::size_t eb        = st.pool->elemBytes();
     const std::size_t kvBlk     = st.pool->blockSize();
-    const std::size_t startElem = slot * st.blocksPerSeq * kvBlk * slotElems;
     const std::size_t nElem     = pos * slotElems;
     img.kv = _e.ops()->allocate(nFullAttn * 2 * nElem * eb);
     std::uint8_t* const kvDst = static_cast<std::uint8_t*>(img.kv.get());
-    for (std::size_t L = 0; L < nFullAttn; ++L) {
-        const std::uint8_t* kSrc =
-            static_cast<const std::uint8_t*>(st.pool->keyPool(L)) + startElem * eb;
-        const std::uint8_t* vSrc =
-            static_cast<const std::uint8_t*>(st.pool->valuePool(L)) + startElem * eb;
-        _e.ops()->appendMemoryCopy(kvDst + (L * 2 + 0) * nElem * eb, kSrc,
-                                  nElem * eb);
-        _e.ops()->appendMemoryCopy(kvDst + (L * 2 + 1) * nElem * eb, vSrc,
-                                  nElem * eb);
-    }
+    st.blocks->forEachRun(slot, pos, [&](std::size_t lb, std::size_t pb, std::size_t nb) {
+        const std::size_t dstElem = lb * kvBlk * slotElems;
+        const std::size_t srcElem = pb * kvBlk * slotElems;
+        const std::size_t runElem =
+            (std::min(pos, (lb + nb) * kvBlk) - lb * kvBlk) * slotElems;
+        for (std::size_t L = 0; L < nFullAttn; ++L) {
+            const std::uint8_t* kSrc =
+                static_cast<const std::uint8_t*>(st.pool->keyPool(L)) + srcElem * eb;
+            const std::uint8_t* vSrc =
+                static_cast<const std::uint8_t*>(st.pool->valuePool(L)) + srcElem * eb;
+            _e.ops()->appendMemoryCopy(kvDst + ((L * 2 + 0) * nElem + dstElem) * eb, kSrc,
+                                      runElem * eb);
+            _e.ops()->appendMemoryCopy(kvDst + ((L * 2 + 1) * nElem + dstElem) * eb, vSrc,
+                                      runElem * eb);
+        }
+    });
     // --- register in the keyed index (host). A duplicate prefix bounces our id
     // back in `evicted` (keep the existing entry); LRU victims also come back —
     // free every returned image's device memory.
@@ -2655,6 +2723,11 @@ bool ServingSession::restorePrefixImageToSlot(std::size_t slot,
     }
     ServingState::CrossSlotPrefixStore::PrefixImage& img = it->second;
     const std::size_t pos = img.pos;
+    // 5.21.29: the slot needs blocks for [0,pos) before the KV copy-IN; when
+    // the shared pool cannot cover them the caller cold-prefills instead.
+    if (!st.blocks->reserve(slot, pos)) {
+        return false;
+    }
     // --- SSM + conv copy-IN into this slot's live slab slice (mirror restore) --
     const std::size_t stStride = st.ssm->stateLayerStride();
     const std::size_t cvStride = st.ssm->convStateLayerStride();
@@ -2673,27 +2746,32 @@ bool ServingSession::restorePrefixImageToSlot(std::size_t slot,
                                   cvSrc + r * cvElems, cvElems * sizeof(float));
         ++r;
     }
-    // --- KV rows [0,pos) copy-IN into this slot's static block-run -----------
+    // --- KV rows [0,pos) copy-IN into this slot's blocks, run by run ---------
     const std::size_t nFullAttn =
         (st.mtp.mtpPoolLayer == std::numeric_limits<std::size_t>::max())
             ? st.pool->numLayers() : st.mtp.mtpPoolLayer;
     const std::size_t slotElems = st.pool->slotElems();
     const std::size_t eb        = st.pool->elemBytes();
     const std::size_t kvBlk     = st.pool->blockSize();
-    const std::size_t startElem = slot * st.blocksPerSeq * kvBlk * slotElems;
     const std::size_t nElem     = pos * slotElems;
     const std::uint8_t* const kvSrc =
         static_cast<const std::uint8_t*>(img.kv.get());
-    for (std::size_t L = 0; L < nFullAttn; ++L) {
-        std::uint8_t* kDst =
-            static_cast<std::uint8_t*>(st.pool->keyPool(L)) + startElem * eb;
-        std::uint8_t* vDst =
-            static_cast<std::uint8_t*>(st.pool->valuePool(L)) + startElem * eb;
-        _e.ops()->appendMemoryCopy(kDst, kvSrc + (L * 2 + 0) * nElem * eb,
-                                  nElem * eb);
-        _e.ops()->appendMemoryCopy(vDst, kvSrc + (L * 2 + 1) * nElem * eb,
-                                  nElem * eb);
-    }
+    st.blocks->forEachRun(slot, pos, [&](std::size_t lb, std::size_t pb, std::size_t nb) {
+        const std::size_t srcElem = lb * kvBlk * slotElems;
+        const std::size_t dstElem = pb * kvBlk * slotElems;
+        const std::size_t runElem =
+            (std::min(pos, (lb + nb) * kvBlk) - lb * kvBlk) * slotElems;
+        for (std::size_t L = 0; L < nFullAttn; ++L) {
+            std::uint8_t* kDst =
+                static_cast<std::uint8_t*>(st.pool->keyPool(L)) + dstElem * eb;
+            std::uint8_t* vDst =
+                static_cast<std::uint8_t*>(st.pool->valuePool(L)) + dstElem * eb;
+            _e.ops()->appendMemoryCopy(kDst, kvSrc + ((L * 2 + 0) * nElem + srcElem) * eb,
+                                      runElem * eb);
+            _e.ops()->appendMemoryCopy(vDst, kvSrc + ((L * 2 + 1) * nElem + srcElem) * eb,
+                                      runElem * eb);
+        }
+    });
     return true;
 }
 

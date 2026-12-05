@@ -94,7 +94,8 @@ public:
                           std::span<const std::size_t>                   startPositions,
                           bool                                           produceToken,
                           std::span<std::int32_t>                        outFirstTok,
-                          std::vector<runtime::TokenLogprobs>* outLp = nullptr);
+                          std::vector<runtime::TokenLogprobs>* outLp = nullptr,
+                          std::span<const std::uint8_t> holeRows = {});
 
     /// See InferenceEngine::servingPrefillChunk.
     /// True when serving runs on the L0/slab substrate (Kolibri-1, Gemma 4)
