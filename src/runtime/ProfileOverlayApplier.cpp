@@ -184,6 +184,13 @@ void ProfileOverlayApplier::applyBackendEnvFlags(const ProbePicks& picks) {
                       bit(*picks.applyGdnProjFuseBatch),
                       "GDN proj fuse (batch)", onOff(*picks.applyGdnProjFuseBatch));
     }
+    // 5.21.29: shared paged KV block pool (vLLM-style, sized from free memory)
+    // instead of maxBatch x maxContext reserved per slot. ServingSession reads
+    // MIMIRMIND_KV_POOL when the serving state is built.
+    if (picks.applyKvPoolShared) {
+        exportEnvFlag("MIMIRMIND_KV_POOL", *picks.applyKvPoolShared ? "shared" : "static",
+                      "paged KV pool", *picks.applyKvPoolShared ? "shared" : "static");
+    }
     // 5.18.30: decode MoE expert GEMM through CUTLASS NVFP4-TC (vs hand
     // m2reg/m4reg). +42% decode conc1/4/8, coherence goldset ship-safe.
     if (picks.applyGroupedMoeDecodeTc) {
