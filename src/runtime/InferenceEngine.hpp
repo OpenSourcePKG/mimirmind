@@ -681,6 +681,11 @@ public:
     /// Back positions [0, nTok) of `slot` with blocks (all or nothing). False
     /// when the pool cannot cover them. Always true on the static pool.
     [[nodiscard]] bool servingReserveSlotKv(std::size_t slot, std::size_t nTok);
+    /// 5.21.30 — exchange two IDLE slots' KV block rows and checkpoint rings
+    /// (shared pool only, no copy). Lets the batcher keep live requests on the
+    /// lowest slots so a decode step does not run idle hole rows. False when
+    /// unsupported (static pool, slab).
+    [[nodiscard]] bool servingSwapIdleSlots(std::size_t a, std::size_t b);
     /// Keep only the blocks of [0, keepTok) of `slot` (0 = release all).
     void        servingTrimSlotKv(std::size_t slot, std::size_t keepTok);
     struct ServingKvBlocks {

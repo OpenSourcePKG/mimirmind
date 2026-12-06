@@ -79,6 +79,11 @@ public:
     /// rest to the pool (a warm-resident slot keeps just its prefix). Static: no-op.
     void trim(std::size_t slot, std::size_t nTok);
 
+    /// Shared: exchange the block rows of slots `a` and `b` (no KV is copied —
+    /// the blocks change owner). False in static mode, where a row is tied to
+    /// its slot's physical run.
+    [[nodiscard]] bool swapRows(std::size_t a, std::size_t b);
+
     /// Positions [0, reservedTokens) of `slot` are backed by blocks.
     [[nodiscard]] std::size_t reservedTokens(std::size_t slot) const noexcept;
 

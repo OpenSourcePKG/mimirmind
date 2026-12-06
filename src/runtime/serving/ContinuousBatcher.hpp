@@ -349,6 +349,14 @@ private:
     /// No-ops on the static pool and the slab. Worker thread, `_mtx` held.
     [[nodiscard]] bool reserveSlotKvForAdmit(std::size_t slot, std::size_t need);
     void reclaimIdleKv();
+    /// 5.21.30 — compact placement. A decode step runs every row of the slot
+    /// prefix [0, highest occupied], idle holes included (and their dummy rows
+    /// still route through the MoE experts), so a request admitted behind warm
+    /// slots slows every live stream. Returns the slot the request should use:
+    /// the lowest free slot below `chosen`, after exchanging the two idle slots
+    /// (KV block rows + checkpoint ring + batcher state, no copy), else
+    /// `chosen`. Shared KV pool only; MIMIRMIND_SLOT_COMPACT=0 disables it.
+    [[nodiscard]] std::size_t compactSlot(std::size_t chosen);
     void evictResidentKv(std::size_t slot);
     [[nodiscard]] std::size_t kvNeed(std::size_t promptLen,
                                      std::size_t maxNew) const noexcept;
@@ -481,6 +489,7 @@ private:
     bool             _sharedKv{false};
     std::size_t      _sharedKvTokens{0};
     bool             _kvPoolWaitLogged{false};
+    bool             _compactSlots{true};   // 5.21.30, shared pool only
     bool             _kvWaitLogged{false};
     // 5.21-III MULTI-SLOT — batch newly-admitted slots' prefill into ONE ragged
     // forward (unlike admit-per-iter, this batches the prefill compute itself).

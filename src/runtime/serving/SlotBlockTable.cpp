@@ -92,6 +92,26 @@ void SlotBlockTable::trim(std::size_t slot, std::size_t nTok) {
     markDirty(slot, keep, n);
 }
 
+bool SlotBlockTable::swapRows(std::size_t a, std::size_t b) {
+    if (a >= _maxSlots || b >= _maxSlots) {
+        throw std::out_of_range{"SlotBlockTable::swapRows: slot out of range"};
+    }
+    if (_mode == Mode::Static) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    const std::size_t n = std::max(_nBlocks[a], _nBlocks[b]);
+    std::swap_ranges(_table.begin() + static_cast<std::ptrdiff_t>(a * _blocksPerSeq),
+                     _table.begin() + static_cast<std::ptrdiff_t>(a * _blocksPerSeq + n),
+                     _table.begin() + static_cast<std::ptrdiff_t>(b * _blocksPerSeq));
+    std::swap(_nBlocks[a], _nBlocks[b]);
+    markDirty(a, 0, n);
+    markDirty(b, 0, n);
+    return true;
+}
+
 std::size_t SlotBlockTable::reservedTokens(std::size_t slot) const noexcept {
     return slot < _maxSlots ? _nBlocks[slot] * _blockSize : 0;
 }

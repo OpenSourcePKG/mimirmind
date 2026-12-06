@@ -167,6 +167,7 @@ public:
     /// 5.21.29 — see InferenceEngine::servingSharedKv and friends.
     [[nodiscard]] bool sharedKvPool() const noexcept;
     [[nodiscard]] bool reserveSlotKv(std::size_t slot, std::size_t nTok);
+    [[nodiscard]] bool swapIdleSlots(std::size_t a, std::size_t b);
     void               trimSlotKv(std::size_t slot, std::size_t keepTok);
     [[nodiscard]] InferenceEngine::ServingKvBlocks kvBlocks() const noexcept;
 

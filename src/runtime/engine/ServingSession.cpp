@@ -226,6 +226,13 @@ struct SlotSsmCheckpointRing {
         }
     }
 
+    void swapSlots(std::size_t a, std::size_t b) {
+        if (slots.empty() || a >= slots.size() || b >= slots.size()) {
+            return;
+        }
+        std::swap(slots[a], slots[b]);
+    }
+
     void clear(std::size_t slot) {
         if (slots.empty() || slot >= slots.size()) {
             return;
@@ -2632,6 +2639,18 @@ std::size_t ServingSession::servingKvBytesPerToken() const noexcept {
 
 bool ServingSession::sharedKvPool() const noexcept {
     return _state != nullptr && _state->blocks != nullptr && _state->blocks->shared();
+}
+
+bool ServingSession::swapIdleSlots(std::size_t a, std::size_t b) {
+    // A warm-resident slot is its KV rows + its checkpoint ring: a warm hit
+    // restores the SSM from the ring, never from the live sub-slab, so the
+    // recurrent state does not move with it.
+    if (_state == nullptr || _state->blocks == nullptr ||
+        !_state->blocks->swapRows(a, b)) {
+        return false;
+    }
+    _state->ckptRing.swapSlots(a, b);
+    return true;
 }
 
 bool ServingSession::reserveSlotKv(std::size_t slot, std::size_t nTok) {

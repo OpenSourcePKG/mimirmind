@@ -3512,6 +3512,10 @@ bool InferenceEngine::servingReserveSlotKv(std::size_t slot, std::size_t nTok) {
     return _servingSession == nullptr || _servingSession->reserveSlotKv(slot, nTok);
 }
 
+bool InferenceEngine::servingSwapIdleSlots(std::size_t a, std::size_t b) {
+    return _servingSession != nullptr && _servingSession->swapIdleSlots(a, b);
+}
+
 void InferenceEngine::servingTrimSlotKv(std::size_t slot, std::size_t keepTok) {
     if (_servingSession != nullptr) {
         _servingSession->trimSlotKv(slot, keepTok);

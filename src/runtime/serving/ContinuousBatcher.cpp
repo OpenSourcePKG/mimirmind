@@ -59,6 +59,9 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
     _prefillChunk = _engine.servingPrefillChunk();
     // 5.21.29 — shared KV block pool: admission reserves blocks per request.
     _sharedKv = _engine.servingSharedKv();
+    if (const char* sc = std::getenv("MIMIRMIND_SLOT_COMPACT")) {
+        _compactSlots = std::atol(sc) > 0;
+    }
     if (_sharedKv) {
         const auto kb   = _engine.servingKvBlocks();
         _sharedKvTokens = kb.usableBlocks * kb.blockSize;
@@ -433,6 +436,23 @@ bool ContinuousBatcher::reserveSlotKvForAdmit(std::size_t slot, std::size_t need
     }
     _kvPoolWaitLogged = false;
     return true;
+}
+
+std::size_t ContinuousBatcher::compactSlot(std::size_t chosen) {
+    if (!_sharedKv || !_compactSlots) {
+        return chosen;
+    }
+    for (std::size_t lo = 0; lo < chosen; ++lo) {
+        if (_slots[lo].occupied) {
+            continue;
+        }
+        if (!_engine.servingSwapIdleSlots(lo, chosen)) {
+            return chosen;
+        }
+        std::swap(_slots[lo], _slots[chosen]);
+        return lo;
+    }
+    return chosen;
 }
 
 void ContinuousBatcher::reclaimIdleKv() {
@@ -2135,11 +2155,12 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                      it != _waiting.end() &&
                      (_admitPerIter == 0 || admitted < _admitPerIter); ) {
                     std::size_t reusePos = 0;
-                    const std::size_t ws = findWarmSlot(it->prompt, reusePos);
+                    std::size_t ws = findWarmSlot(it->prompt, reusePos);
                     if (ws == std::numeric_limits<std::size_t>::max()) {
                         ++it;
                         continue;
                     }
+                    ws = compactSlot(ws);   // 5.21.30: resident moves down, no copy
                     Slot& s = _slots[ws];
                     // 5.21.29: the continuation's blocks first (the slot keeps its
                     // resident prefix); short pool -> it waits for the cold pass.
@@ -2205,10 +2226,11 @@ void ContinuousBatcher::admitCrossSlots(std::size_t& admitted,
                         ++it;
                         continue;   // no usable cross-slot prefix -> cold loop
                     }
-                    const std::size_t i = pickColdSlot();
+                    std::size_t i = pickColdSlot();
                     if (i == std::numeric_limits<std::size_t>::max()) {
                         break;      // no free slot this iteration
                     }
+                    i = compactSlot(i);   // 5.21.30
                     // 5.21.29: blocks for the whole request before the copy-IN.
                     if (!reserveSlotKvForAdmit(i, kvNeed(it->prompt.size(), it->maxNew))) {
                         break;      // shared KV pool short: wait (FIFO)
@@ -2311,6 +2333,9 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                     i = plan.slot;
                 } else {
                     i = pickColdSlot();
+                    if (i != std::numeric_limits<std::size_t>::max()) {
+                        i = compactSlot(i);   // 5.21.30
+                    }
                 }
                 if (i == std::numeric_limits<std::size_t>::max()) {
                     break;   // no free slot this iteration

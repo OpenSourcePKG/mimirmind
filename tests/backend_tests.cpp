@@ -2300,6 +2300,26 @@ TEST(slotBlockTable_trimKeepsPrefixBlocks) {
     EXPECT_EQ(t.reservedTokens(0), std::size_t{32});
 }
 
+TEST(slotBlockTable_swapRowsMovesBlocksBetweenSlots) {
+    using ::mimirmind::runtime::serving::SlotBlockTable;
+    SlotBlockTable t{SlotBlockTable::Mode::Shared, 3, 4, 16, 12};
+    EXPECT_TRUE(t.reserve(0, 48));                // 3 blocks
+    EXPECT_TRUE(t.reserve(2, 16));                // 1 block
+    const std::uint32_t a0 = t.blockOf(0, 0), a2 = t.blockOf(0, 32), c0 = t.blockOf(2, 0);
+    (void)t.takeDirtyRanges();
+    EXPECT_TRUE(t.swapRows(0, 2));
+    EXPECT_EQ(t.reservedTokens(0), std::size_t{16});
+    EXPECT_EQ(t.reservedTokens(2), std::size_t{48});
+    EXPECT_EQ(t.blockOf(0, 0),  c0);
+    EXPECT_EQ(t.blockOf(2, 0),  a0);
+    EXPECT_EQ(t.blockOf(2, 32), a2);
+    EXPECT_EQ(t.row(0)[1], static_cast<std::int32_t>(t.scratchBlock()));
+    EXPECT_EQ(t.takeDirtyRanges().size(), std::size_t{2});
+    SlotBlockTable s{SlotBlockTable::Mode::Static, 2, 4, 16,
+                     SlotBlockTable::staticPoolBlocks(2, 4)};
+    EXPECT_TRUE(!s.swapRows(0, 1));
+}
+
 TEST(slotBlockTable_dirtyRangesCoverOnlyNewEntries) {
     using ::mimirmind::runtime::serving::SlotBlockTable;
     SlotBlockTable t{SlotBlockTable::Mode::Shared, 3, 8, 16, 20};
