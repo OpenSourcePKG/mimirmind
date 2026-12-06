@@ -3,6 +3,21 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-06 — 5.21.29 shared KV pool DEPLOYED on GB10 prod (bin ba9b813f, profile flag, 13:37)
+
+Binary ba9b813f (f577341..b1bdb68) + GB10 profile `MIMIRMIND_KV_POOL_SHARED` apply:true.
+Rollback: `build-cudnn/mimirmind.prodbak_52129` (9915adbf) + `ptx.prodbak_52129`,
+`configs/hw/007898c7ed2e02b2/probe-result.json.prodbak_52129` (or apply:false).
+
+- Prod primary kolibri1 runs the L0 slab: unaffected by the flag (no paged pool built).
+- kolibri1 smoke: needle/followup ok, tool ok, TTFT 4k 6.02 s (5.21.27 deploy: 6.02 s),
+  health 200 (kolibri1/rerank/embed/laya), illegal=0.
+- Pegenaut check 108/122 = 5.21.27 deploy, 0 regressions.
+- Greedy vs 5.21.27 deploy 5/12; kolibri1 greedy varies across restarts on the same
+  binary too (A vs A2 8/12, same server 6/12, 5227 vs 5227b 7/12) -> noise.
+- qwen3.6 with the profile, no explicit env, 64 slots: pool 29.3 GiB (42 contexts),
+  TTFT 1.20/2.19/4.69 s at 4k/8k/16k, pdec 64 423 tok/s, goldset 30/30.
+
 ## 2026-12-05 — 5.21.29.5/.8 64-slot shared-pool endurance (qwen3.6, NOT deployed)
 
 8 rounds of mixed load (pdec 64, conc 16x4k / 8x16k / 32x2k, mixed, needle) per run.
