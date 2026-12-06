@@ -17,6 +17,16 @@ void SlotSampling::reset(std::size_t maxBatch) {
     _recent.assign(maxBatch, {});
 }
 
+void SlotSampling::swapSlots(std::size_t a, std::size_t b) {
+    if (a == b || a >= _params.size() || b >= _params.size()) {
+        return;
+    }
+    std::swap(_params[a], _params[b]);
+    std::swap(_samplers[a], _samplers[b]);
+    std::swap(_constraints[a], _constraints[b]);
+    std::swap(_recent[a], _recent[b]);
+}
+
 void SlotSampling::configure(std::size_t                    slot,
                              const compute::SamplingParams& params,
                              float                          finalLogitSoftcap,

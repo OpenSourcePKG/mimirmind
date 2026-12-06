@@ -63,6 +63,11 @@ public:
                                       std::span<float>      row,
                                       runtime::TokenLogprobs* outLp);
 
+    /// 5.21.31 — exchange the whole sampling state (params, sampler RNG,
+    /// grammar constraint, penalty history) of two slots, so a live request
+    /// keeps its stream when the batcher moves it to another slot.
+    void swapSlots(std::size_t a, std::size_t b);
+
 private:
     // The sampler only reads the `penaltyWindow` tail of the history.
     static constexpr std::size_t kRecentCap = 512;

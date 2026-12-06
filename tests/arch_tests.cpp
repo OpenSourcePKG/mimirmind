@@ -1926,6 +1926,25 @@ TEST(slotSampling_logprobsFromRawRow) {
     EXPECT_EQ(lp.top.size(), static_cast<std::size_t>(2));
 }
 
+TEST(slotSampling_swapSlotsMovesState) {
+    // 5.21.31: a live request moved to another slot keeps its params and the
+    // penalty history, so its next token is the same as before the move.
+    mimirmind::runtime::serving::SlotSampling s;
+    s.reset(3);
+    mimirmind::compute::SamplingParams p;
+    p.repetitionPenalty = 1.5F;
+    p.penaltyWindow     = 64;
+    const std::vector<std::int32_t> tail{1};
+    s.configure(2, p, 0.0F, tail);
+    s.swapSlots(0, 2);
+    EXPECT_TRUE(!s.plainArgmax(0));
+    EXPECT_TRUE(s.plainArgmax(2));
+    std::vector<float> row{0.1F, 2.5F, -1.0F, 2.4F};
+    EXPECT_EQ(s.select(0, std::span<float>(row), nullptr), 3);
+    s.swapSlots(1, 7);   // out of range: no-op
+    EXPECT_TRUE(s.plainArgmax(1));
+}
+
 int main() {
     return mm::test::run();
 }

@@ -2653,6 +2653,43 @@ bool ServingSession::swapIdleSlots(std::size_t a, std::size_t b) {
     return true;
 }
 
+bool ServingSession::moveLiveSlot(std::size_t dst, std::size_t src) {
+    // A live request is its KV rows (block table), its live SSM+conv rows,
+    // its checkpoint ring and its sampling state. The rows and the ring change
+    // owner; only the recurrent rows are copied (src -> dst, stream-ordered
+    // after every queued step that wrote them). dst is idle: its live
+    // recurrent rows carry nothing (a warm hit restores from the ring).
+    if (_state == nullptr || _state->blocks == nullptr || dst == src ||
+        !_state->mtp.nextnLen.empty() || dst >= _state->maxBatch ||
+        src >= _state->maxBatch || !_state->blocks->swapRows(dst, src)) {
+        return false;
+    }
+    _state->ckptRing.swapSlots(dst, src);
+    _state->sampling.swapSlots(dst, src);
+    if (_state->ssm != nullptr) {
+        SsmState&           ssm      = *_state->ssm;
+        compute::ComputeOps& ops     = *_e.ops();
+        const std::size_t   stStride = ssm.stateLayerStride();
+        const std::size_t   cvStride = ssm.convStateLayerStride();
+        const std::size_t   stElems  = ssm.stateElemsPerLayer();
+        const std::size_t   cvElems  = ssm.convStateElemsPerLayer();
+        float* const        st       = ssm.statePtr();
+        float* const        cv       = ssm.convStatePtr();
+        for (std::size_t L = 0; L < _state->blockCount; ++L) {
+            if (!_e.config().isRecurrentLayer(L)) {
+                continue;
+            }
+            ops.appendMemoryCopy(st + L * stStride + dst * stElems,
+                                 st + L * stStride + src * stElems,
+                                 stElems * sizeof(float));
+            ops.appendMemoryCopy(cv + L * cvStride + dst * cvElems,
+                                 cv + L * cvStride + src * cvElems,
+                                 cvElems * sizeof(float));
+        }
+    }
+    return true;
+}
+
 bool ServingSession::reserveSlotKv(std::size_t slot, std::size_t nTok) {
     if (_state == nullptr || _state->blocks == nullptr) {
         return true;   // slab substrate / no paged pool: nothing to reserve

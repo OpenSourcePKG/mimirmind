@@ -357,6 +357,13 @@ private:
     /// (KV block rows + checkpoint ring + batcher state, no copy), else
     /// `chosen`. Shared KV pool only; MIMIRMIND_SLOT_COMPACT=0 disables it.
     [[nodiscard]] std::size_t compactSlot(std::size_t chosen);
+    /// 5.21.31 — condense after a retire (vLLM InputBatch.condense): while a
+    /// hole sits below the highest live slot, move that slot's request down
+    /// into the lowest hole, so the decode prefix shrinks to the live count.
+    /// Only slots that are decoding move (no pending or in-band prefill, not
+    /// admitted this iteration: `busy`). Shared KV pool only;
+    /// MIMIRMIND_SLOT_CONDENSE=0 disables it.
+    void condenseLiveSlots(const std::vector<std::size_t>& busy);
     void evictResidentKv(std::size_t slot);
     [[nodiscard]] std::size_t kvNeed(std::size_t promptLen,
                                      std::size_t maxNew) const noexcept;
@@ -490,6 +497,7 @@ private:
     std::size_t      _sharedKvTokens{0};
     bool             _kvPoolWaitLogged{false};
     bool             _compactSlots{true};   // 5.21.30, shared pool only
+    bool             _condenseSlots{true};  // 5.21.31, shared pool only
     bool             _kvWaitLogged{false};
     // 5.21-III MULTI-SLOT — batch newly-admitted slots' prefill into ONE ragged
     // forward (unlike admit-per-iter, this batches the prefill compute itself).

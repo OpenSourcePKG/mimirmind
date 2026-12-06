@@ -168,6 +168,7 @@ public:
     [[nodiscard]] bool sharedKvPool() const noexcept;
     [[nodiscard]] bool reserveSlotKv(std::size_t slot, std::size_t nTok);
     [[nodiscard]] bool swapIdleSlots(std::size_t a, std::size_t b);
+    [[nodiscard]] bool moveLiveSlot(std::size_t dst, std::size_t src);
     void               trimSlotKv(std::size_t slot, std::size_t keepTok);
     [[nodiscard]] InferenceEngine::ServingKvBlocks kvBlocks() const noexcept;
 

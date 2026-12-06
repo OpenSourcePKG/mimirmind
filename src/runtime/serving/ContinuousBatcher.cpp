@@ -62,6 +62,9 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
     if (const char* sc = std::getenv("MIMIRMIND_SLOT_COMPACT")) {
         _compactSlots = std::atol(sc) > 0;
     }
+    if (const char* sc = std::getenv("MIMIRMIND_SLOT_CONDENSE")) {
+        _condenseSlots = std::atol(sc) > 0;
+    }
     if (_sharedKv) {
         const auto kb   = _engine.servingKvBlocks();
         _sharedKvTokens = kb.usableBlocks * kb.blockSize;
@@ -453,6 +456,41 @@ std::size_t ContinuousBatcher::compactSlot(std::size_t chosen) {
         return lo;
     }
     return chosen;
+}
+
+void ContinuousBatcher::condenseLiveSlots(const std::vector<std::size_t>& busy) {
+    if (!_sharedKv || !_condenseSlots) {
+        return;
+    }
+    while (true) {
+        std::size_t hi = _slots.size();
+        for (std::size_t i = _slots.size(); i-- > 0;) {
+            if (_slots[i].occupied) {
+                hi = i;
+                break;
+            }
+        }
+        if (hi == _slots.size()) {
+            return;
+        }
+        std::size_t lo = 0;
+        while (lo < hi && _slots[lo].occupied) {
+            ++lo;
+        }
+        if (lo == hi) {
+            return;   // no hole below the highest live slot
+        }
+        const Slot& s = _slots[hi];
+        const bool decoding = !s.pendingPrefill && s.pos >= s.promptLen &&
+                              (!_mixedStep || s.prefillPos >= s.promptLen);
+        if (!decoding ||
+            std::find(busy.begin(), busy.end(), hi) != busy.end() ||
+            !_engine.servingMoveLiveSlot(lo, hi)) {
+            return;   // the top slot cannot move: the prefix cannot shrink
+        }
+        std::swap(_slots[lo], _slots[hi]);
+        MM_LOG_DEBUG("serving", "condense: live slot {} -> {}", hi, lo);
+    }
 }
 
 void ContinuousBatcher::reclaimIdleKv() {
@@ -1877,6 +1915,13 @@ void ContinuousBatcher::workerLoop() {
                         ssmRestore.push_back(si);
                     }
                 }
+            }
+
+            // 5.21.31 — holes left by retires: move live requests down.
+            if (_sharedKv && _condenseSlots) {
+                std::vector<std::size_t> busy = toPrefill;
+                busy.insert(busy.end(), ssmRestore.begin(), ssmRestore.end());
+                condenseLiveSlots(busy);
             }
 
             for (std::size_t i = 0; i < _maxBatch; ++i) {

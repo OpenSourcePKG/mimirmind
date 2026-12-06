@@ -686,6 +686,11 @@ public:
     /// lowest slots so a decode step does not run idle hole rows. False when
     /// unsupported (static pool, slab).
     [[nodiscard]] bool servingSwapIdleSlots(std::size_t a, std::size_t b);
+    /// 5.21.31 — move the live request of slot `src` into the idle slot `dst`
+    /// (block rows + checkpoint ring + sampling state change owner, the
+    /// recurrent rows are copied; dst's idle state goes to src). Shared pool
+    /// only, not with MTP; false when unsupported.
+    [[nodiscard]] bool servingMoveLiveSlot(std::size_t dst, std::size_t src);
     /// Keep only the blocks of [0, keepTok) of `slot` (0 = release all).
     void        servingTrimSlotKv(std::size_t slot, std::size_t keepTok);
     struct ServingKvBlocks {
