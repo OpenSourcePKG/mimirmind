@@ -3,6 +3,29 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-06 — 5.21.31 condense live requests after retires (qwen3.6, 64 slots, NOT deployed)
+
+Commit a9cf542, bin 0ef88d23. A retire leaves a hole below the live requests and the
+decode step kept running that row until a new request filled it. The batcher now moves the
+highest decoding request into the lowest hole (vLLM InputBatch.condense): block row, ckpt
+ring and sampling state change owner, only the recurrent SSM+conv rows are copied.
+
+Long streams (400 tok) decoding after staggered short ones (48 tok) retire, tail tok/s
+per stream (A / off / A2):
+
+| scenario | condense on | condense off | condense on (A2) |
+|---|---|---|---|
+| 6 short + 1 long | 45.4 | 20.1 | 44.5 |
+| 12 short + 2 long | 26.0 | 15.6 | 25.6 |
+| 20 short + 2 long | 25.9 | 13.2 | 25.6 |
+| 30 short + 4 long | 24.0 | 10.5 | 23.7 |
+
+- pdec 1 / 4 / 16 unchanged (45.3-46.4 / 89-90 / 222-227 agg).
+- Goldset 30/30, identical across all three runs; greedy N64 == F64 == N64b 12/12.
+- Warm hits 3 = 3, needle/follow-up ok, illegal 0.
+- First window (short requests of 1-2 tokens) retired before the long ones were admitted,
+  so it mostly measured no holes; only 30+4 showed +17 %. Keep short requests running.
+
 ## 2026-12-06 — 5.21.30 compact slot placement DEPLOYED on GB10 prod (bin ac0046a7, 16:15)
 
 Binary ac0046a7 (956480d), profile unchanged (96f8c352). Rollback:
