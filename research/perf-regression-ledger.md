@@ -3,7 +3,18 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
-## 2026-12-06 — 5.21.31 condense live requests after retires (qwen3.6, 64 slots, NOT deployed)
+## 2026-12-06 — 5.21.31 condense live requests DEPLOYED on GB10 prod (bin 0ef88d23, 19:26)
+
+Binary 0ef88d23 (a9cf542), profile unchanged (96f8c352). Rollback:
+`build-cudnn/mimirmind.prodbak_52131` (ac0046a7) + `ptx.prodbak_52131`.
+
+- Prod primary kolibri1 runs the L0 slab: condense is shared-pool only, no effect there.
+- kolibri1 smoke: needle/followup ok, tool ok, TTFT 4k 6.01 s (5.21.30 deploy: 6.01 s),
+  health 200, illegal 0, embed side-model ok.
+- Pegenaut 108/122 checks, 0 regressions vs the 5.21.30 deploy.
+- Greedy vs 5.21.30 deploy 8/12 (restart noise on kolibri1, earlier deploys 5-8/12).
+
+## 2026-12-06 — 5.21.31 condense live requests after retires (qwen3.6, 64 slots)
 
 Commit a9cf542, bin 0ef88d23. A retire leaves a hole below the live requests and the
 decode step kept running that row until a new request filled it. The batcher now moves the
