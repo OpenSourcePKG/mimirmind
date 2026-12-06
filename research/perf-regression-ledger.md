@@ -3,7 +3,19 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
-## 2026-12-06 — 5.21.30 compact slot placement (qwen3.6, 64 slots, NOT deployed)
+## 2026-12-06 — 5.21.30 compact slot placement DEPLOYED on GB10 prod (bin ac0046a7, 16:15)
+
+Binary ac0046a7 (956480d), profile unchanged (96f8c352). Rollback:
+`build-cudnn/mimirmind.prodbak_52130` (ba9b813f) + `ptx.prodbak_52130`.
+
+- Prod primary kolibri1 runs the L0 slab: compaction is shared-pool only, no effect there.
+- kolibri1 smoke: needle/followup ok, tool ok, TTFT 4k 6.01 s (5.21.29 deploy: 6.02 s),
+  health 200, illegal 0, embed side-model ok.
+- Pegenaut 106/120 checks: the two "regressions" `chatDE_name.lang/.clean` were not judged
+  (answer is a correct short German reply with an emoji), no real regression.
+- Greedy vs 5.21.29 deploy 6/12 (restart noise on kolibri1, earlier deploys 5-8/12).
+
+## 2026-12-06 — 5.21.30 compact slot placement (qwen3.6, 64 slots)
 
 Commit 956480d, bin ac0046a7. Root cause of the slow few-stream decode: warm-resident
 slots held the low slot indices, new requests landed behind them, and every decode step
