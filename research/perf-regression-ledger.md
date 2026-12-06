@@ -3,6 +3,23 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-06 — 5.21.30 compact slot placement (qwen3.6, 64 slots, NOT deployed)
+
+Commit 956480d, bin ac0046a7. Root cause of the slow few-stream decode: warm-resident
+slots held the low slot indices, new requests landed behind them, and every decode step
+ran the idle hole rows (dummy tokens through the MoE experts too). Same at 16 slots.
+
+| run | 1 stream fresh / filled | 4 streams agg fresh / filled | greedy run-to-run |
+|---|---|---|---|
+| warm slots off (reference) | 44.6 / 45.7 | 86.8 / 87.9 | – |
+| compaction off (old) | 15.4 / 18.7 | 65.5 / 51.6 | 3/12 |
+| compaction on (A) | 45.9 / 45.9 | 89.0 / 89.3 | 12/12 |
+| compaction on (A2) | 45.2 / 45.3 | 88.7 / 88.6 | 12/12 |
+
+- Warm-slot hits unchanged (3 = 3); needle/follow-up (6144 cached) ok; goldset 30/30.
+- Greedy now identical across runs and servers (C64 == C64b 12/12): the hole rows were
+  what made greedy history-dependent.
+
 ## 2026-12-06 — 5.21.29 shared KV pool DEPLOYED on GB10 prod (bin ba9b813f, profile flag, 13:37)
 
 Binary ba9b813f (f577341..b1bdb68) + GB10 profile `MIMIRMIND_KV_POOL_SHARED` apply:true.
