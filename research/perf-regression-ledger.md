@@ -3,6 +3,12 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-07 — 8.34.10 models tab DEPLOYED on GB10 prod (bin e6657b43, 21:31)
+
+Rollback: `build-cudnn/mimirmind.prodbak_83410` (1afbde2d) + `build-cudnn/admin.prodbak_83410`.
+Server code only (new `/v1/admin/models`, `/v1/models` refactor). `/v1/models` byte-identical
+before/after, needle/followup/tool ok, health 200, admin live test 34/34, illegal 0.
+
 ## 2026-12-07 — 8.34 admin API + admin UI DEPLOYED on GB10 prod (bin 1afbde2d, 21:06)
 
 Binary 1afbde2d (perf-src + 8.34.2-8.34.8, commits 96bad91..HEAD), profile unchanged.
