@@ -19,6 +19,7 @@
 #include "hugin/LogitMath.hpp"
 #include "hugin/McpServer.hpp"
 #include "hugin/McpSocketDaemon.hpp"
+#include "core/log/LogRing.hpp"
 #include "hugin/SeparationMath.hpp"
 #include "hugin/TreeParzenEstimator.hpp"
 #include "compute/IRuneSteerOps.hpp"
@@ -897,7 +898,9 @@ TEST(daemon_socket_serves_jsonrpc_and_status_tools) {
     fwd.registerOn(server);
     const std::string path = (std::filesystem::temp_directory_path() /
                               ("hugin_d_" + std::to_string(::getpid()) + ".sock")).string();
-    hg::McpSocketDaemon daemon{server, fwd, {.socketPath = path, .idleReleaseSeconds = 1}};
+    auto ring = std::make_shared<mimirmind::core::log::LogRing>(16);
+    ring->append("hugin booted", 'e', 1);
+    hg::McpSocketDaemon daemon{server, fwd, {.socketPath = path, .idleReleaseSeconds = 1, .logRing = ring}};
     std::atomic<bool> stop{false};
     std::thread t([&] { daemon.run([&] { return stop.load(); }); });
 
@@ -954,6 +957,19 @@ TEST(daemon_socket_serves_jsonrpc_and_status_tools) {
         got.append(buf, static_cast<std::size_t>(n));
     }
     EXPECT_EQ(json::parse(got.substr(0, got.find('\n')))["result"]["structuredContent"]["calls"].get<int>(), 2);
+
+    // logs tool: captured lines, and it does not count as use either.
+    const std::string lg = R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"logs","arguments":{"after":0}}})" "\n";
+    EXPECT_EQ(::send(fd, lg.data(), lg.size(), 0), static_cast<ssize_t>(lg.size()));
+    got.clear();
+    while (got.find('\n') == std::string::npos) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        got.append(buf, static_cast<std::size_t>(n));
+    }
+    const json logs = json::parse(got.substr(0, got.find('\n')))["result"]["structuredContent"];
+    EXPECT_EQ(logs["lines"][0]["text"].get<std::string>(), std::string{"hugin booted"});
+    EXPECT_EQ(logs["next"].get<int>(), 1);
     ::close(fd);
 
     stop = true;

@@ -3,11 +3,13 @@
 
 #pragma once
 
+#include "core/log/LogRing.hpp"
 #include "hugin/McpServer.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace mimirmind::hugin {
@@ -27,11 +29,13 @@ class ForwardTools;
  * the first forward tool call. After `idleReleaseSeconds` without a call the
  * daemon drops every engine again (ForwardTools::releaseEngines), so the
  * working set beside serving only exists while someone is tracing. Status
- * polls (engine_status, ping, tools/list) do not count as use.
+ * polls (engine_status, logs, ping, tools/list) do not count as use.
  *
- * Registers two tools on the server:
+ * Registers tools on the server:
  *  - engine_status    resident?, target, attach socket, idle timings, calls
  *  - release_engines  drop the engines now
+ *  - logs             captured stderr lines after a sequence number (8.34.13;
+ *                     only with a log ring)
  *
  * The socket file is created 0600 (owner only); a stale file is replaced.
  */
@@ -42,6 +46,8 @@ public:
         std::int64_t idleReleaseSeconds{600};   ///< <= 0: never release
         std::int64_t clientIdleSeconds{120};    ///< close a silent connection
         std::size_t  maxLineBytes{1u << 20};
+        /// Captured stderr for the `logs` tool; null → no tool.
+        std::shared_ptr<core::log::LogRing> logRing{};
     };
 
     McpSocketDaemon(McpServer& server, ForwardTools& forward, Options options);
@@ -58,6 +64,7 @@ private:
     using Clock = std::chrono::steady_clock;
 
     void registerTools();
+    void registerLogsTool();
     void serveClient(int fd, const std::function<bool()>& stopRequested);
     void maybeRelease();
     /// engine_status / ping / tools/list / initialize: no activity.

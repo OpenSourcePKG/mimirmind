@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+namespace mimirmind::core::log {
+class LogRing;
+}
+
 namespace mimirmind::runtime {
 class Drafter;
 class InferenceEngine;
@@ -190,6 +194,9 @@ struct ServerConfig {
     /// Hugin daemon socket for the admin Net view (8.34.11). Empty → off.
     std::string   huginSocket{};
     int           huginTimeoutSeconds{300};
+
+    /// Captured stdout/stderr for the live log view (8.34.13). Null → off.
+    std::shared_ptr<core::log::LogRing> logRing{};
 
     /// TCP port for the listener.
     std::uint16_t port{8080};

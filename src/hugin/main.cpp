@@ -9,6 +9,8 @@
 #include "hugin/InspectTools.hpp"
 #include "hugin/McpServer.hpp"
 #include "hugin/McpSocketDaemon.hpp"
+#include "core/log/LogRing.hpp"
+#include "core/log/StreamCapture.hpp"
 #include "hugin/RuneStaging.hpp"
 #include "hugin/SurgeryTools.hpp"
 #include "hugin/TrainTools.hpp"
@@ -17,6 +19,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <memory>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -102,6 +105,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // 8.34.13 — daemon mode keeps its stderr (and the engine's stdout,
+    // which points there) in memory for the admin live log view.
+    std::shared_ptr<mimirmind::core::log::LogRing>      logRing;
+    std::unique_ptr<mimirmind::core::log::StreamCapture> capture;
+    if (!listenSocket.empty()) {
+        logRing = std::make_shared<mimirmind::core::log::LogRing>(5000);
+        capture = std::make_unique<mimirmind::core::log::StreamCapture>(STDERR_FILENO, 'e', logRing);
+        if (capture->active()) {
+            ::dup2(STDERR_FILENO, STDOUT_FILENO);
+        }
+    }
+
     try {
         mimirmind::hugin::McpServer    server{"hugin", kVersion};
         mimirmind::hugin::InspectTools inspect{model, tokenizerGguf};
@@ -124,7 +139,7 @@ int main(int argc, char** argv) {
             std::signal(SIGPIPE, SIG_IGN);
             mimirmind::hugin::McpSocketDaemon daemon{
                 server, forwardTools,
-                {.socketPath = listenSocket, .idleReleaseSeconds = idleReleaseSeconds}};
+                {.socketPath = listenSocket, .idleReleaseSeconds = idleReleaseSeconds, .logRing = logRing}};
             std::cerr << "hugin " << kVersion << ": daemon mode"
                       << (model.empty() ? std::string{} : " (model '" + model + "')") << "\n";
             daemon.run([] { return gStop != 0; });

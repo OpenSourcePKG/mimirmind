@@ -18,6 +18,9 @@
 #include "server/HostProbe.hpp"
 #include "server/AdminLoginSessions.hpp"
 #include "server/AdminModelsView.hpp"
+#include "server/AdminLogsHandler.hpp"
+#include "core/log/LogRing.hpp"
+#include "core/log/StreamCapture.hpp"
 #include "server/AdminTraceHandler.hpp"
 #include "server/HuginClient.hpp"
 #include "server/ModelArchitectureJson.hpp"
@@ -39,6 +42,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #define EXPECT_FALSE(c) EXPECT_TRUE(!(c))
@@ -754,6 +758,95 @@ TEST(model_architecture_json_block_kinds) {
     EXPECT_EQ(j["block_kinds"][0].get<std::string>(), std::string{"sliding"});
     EXPECT_EQ(j["block_kinds"][1].get<std::string>(), std::string{"global"});
     EXPECT_EQ(j["block_kinds"][2].get<std::string>(), std::string{"full"});   // pattern shorter than blocks
+}
+
+
+TEST(log_ring_tail_follow_and_truncation) {
+    namespace lg = mimirmind::core::log;
+    lg::LogRing ring{4};
+    auto p = ring.since(0, 10);
+    EXPECT_TRUE(p.lines.empty());
+    EXPECT_EQ(p.next, 0u);
+    for (int i = 1; i <= 3; ++i) ring.append("l" + std::to_string(i), 'e', i);
+    p = ring.since(0, 2);                                  // tail
+    EXPECT_EQ(p.lines.size(), 2u);
+    EXPECT_EQ(p.lines[0].text, std::string{"l2"});
+    EXPECT_EQ(p.next, 3u);
+    p = ring.since(3, 10);                                 // nothing new
+    EXPECT_TRUE(p.lines.empty());
+    EXPECT_EQ(p.next, 3u);
+    for (int i = 4; i <= 9; ++i) ring.append("l" + std::to_string(i), 'o', i);
+    p = ring.since(3, 10);                                 // 4,5 fell out (capacity 4)
+    EXPECT_TRUE(p.truncated);
+    EXPECT_EQ(p.lines.front().seq, 6u);
+    EXPECT_EQ(p.lines.back().seq, 9u);
+    p = ring.since(7, 1);                                  // paging
+    EXPECT_EQ(p.lines.size(), 1u);
+    EXPECT_EQ(p.lines[0].seq, 8u);
+    EXPECT_EQ(p.next, 8u);
+}
+
+TEST(stream_capture_tees_fd_into_ring) {
+    namespace lg = mimirmind::core::log;
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("mm_cap_" + std::to_string(::getpid()) + ".txt")).string();
+    const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    auto ring = std::make_shared<lg::LogRing>(100);
+    {
+        lg::StreamCapture cap{fd, 'e', ring};
+        EXPECT_TRUE(cap.active());
+        const std::string data = "first line\r\nsecond\n\npartial";
+        EXPECT_EQ(::write(fd, data.data(), data.size()), static_cast<ssize_t>(data.size()));
+    }   // restores fd, drains
+    const std::string again = "\nafter\n";
+    EXPECT_EQ(::write(fd, again.data(), again.size()), static_cast<ssize_t>(again.size()));
+    ::close(fd);
+    std::ifstream in(path, std::ios::binary);
+    const std::string file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(file, std::string{"first line\r\nsecond\n\npartial\nafter\n"});   // target saw everything unchanged
+    const auto p = ring->since(0, 100);
+    EXPECT_EQ(p.lines.size(), 4u);   // after restore nothing more is captured
+    EXPECT_EQ(p.lines[0].text, std::string{"first line"});
+    EXPECT_EQ(p.lines[1].text, std::string{"second"});
+    EXPECT_EQ(p.lines[2].text, std::string{""});
+    EXPECT_EQ(p.lines[3].text, std::string{"partial"});
+    std::filesystem::remove(path);
+}
+
+TEST(admin_logs_handler_engine_and_hugin) {
+    auto ring = std::make_shared<mimirmind::core::log::LogRing>(10);
+    ring->append("boot", 'o', 1);
+    ring->append("[WARN ] x", 'e', 2);
+    nlohmann::json lastArgs;
+    bool busy = false;
+    srv::AdminLogsHandler h{ring, true, [&](const std::string& tool, const nlohmann::json& a)
+        -> std::expected<nlohmann::json, HE> {
+        lastArgs = a;
+        if (busy) return std::unexpected(HE{HK::Busy, "trace running"});
+        EXPECT_EQ(tool, std::string{"logs"});
+        return nlohmann::json{{"lines", nlohmann::json::array()}, {"next", 7}};
+    }};
+    auto r = h.get("", "", "");
+    EXPECT_EQ(r.status, 200);
+    EXPECT_EQ(r.body["lines"].size(), 2u);
+    EXPECT_EQ(r.body["lines"][0]["stream"].get<std::string>(), std::string{"stdout"});
+    EXPECT_EQ(r.body["next"].get<int>(), 2);
+    EXPECT_EQ(h.get("engine", "2", "10").body["lines"].size(), 0u);
+    EXPECT_EQ(h.get("engine", "x", "").status, 400);
+    EXPECT_EQ(h.get("engine", "", "0").status, 400);
+    EXPECT_EQ(h.get("engine", "", "5000").status, 400);
+    EXPECT_EQ(h.get("other", "", "").status, 400);
+    r = h.get("hugin", "5", "50");
+    EXPECT_EQ(r.status, 200);
+    EXPECT_EQ(r.body["source"].get<std::string>(), std::string{"hugin"});
+    EXPECT_EQ(lastArgs["after"].get<int>(), 5);
+    EXPECT_EQ(lastArgs["limit"].get<int>(), 50);
+    busy = true;
+    EXPECT_EQ(h.get("hugin", "", "").status, 409);
+    srv::AdminLogsHandler off{nullptr, false, [](const std::string&, const nlohmann::json&)
+        -> std::expected<nlohmann::json, HE> { return nlohmann::json::object(); }};
+    EXPECT_TRUE(!off.get("engine", "", "").body["enabled"].get<bool>());
+    EXPECT_EQ(off.get("hugin", "", "").status, 503);
 }
 
 int main() { return mm::test::run(); }

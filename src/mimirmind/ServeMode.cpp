@@ -22,6 +22,8 @@
 #include "core/ipc/ShmIpcImporter.hpp"
 #endif
 #include "core/log/Log.hpp"
+#include "core/log/LogRing.hpp"
+#include "core/log/StreamCapture.hpp"
 #include "core/os/GovernorLock.hpp"
 #include "core/security/ApiKeyStore.hpp"
 #include "core/security/SelfSignedCert.hpp"
@@ -68,6 +70,8 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -394,6 +398,20 @@ extern "C" void signalStop(int /*sig*/) {
 namespace mimirmind::cli {
 
 int runServe(const CliArgs& args, const ::mimirmind::core::config::Config& cfg) {
+    // 8.34.13 — tee stdout/stderr into memory for the admin live log view
+    // (first, so the boot log is in it). Output to docker logs is unchanged.
+    std::shared_ptr<::mimirmind::core::log::LogRing>      logRing;
+    std::unique_ptr<::mimirmind::core::log::StreamCapture> captureErr, captureOut;
+    if (cfg.server.admin.logLines > 0) {
+        std::cout.flush();
+        logRing    = std::make_shared<::mimirmind::core::log::LogRing>(cfg.server.admin.logLines);
+        captureErr = std::make_unique<::mimirmind::core::log::StreamCapture>(STDERR_FILENO, 'e', logRing);
+        captureOut = std::make_unique<::mimirmind::core::log::StreamCapture>(STDOUT_FILENO, 'o', logRing);
+        if (!captureErr->active()) {
+            std::cerr << "serve: live log capture unavailable (pipe/dup failed)\n";
+        }
+    }
+
     std::cout << kBanner;
     std::cout.flush();
 
@@ -600,6 +618,7 @@ int runServe(const CliArgs& args, const ::mimirmind::core::config::Config& cfg) 
     // 8.34.11 — Hugin daemon for the admin Net view.
     scfg.huginSocket         = cfg.server.admin.hugin.socket;
     scfg.huginTimeoutSeconds = cfg.server.admin.hugin.timeoutSeconds;
+    scfg.logRing             = logRing;
 
     // Process-wide thermal / power / fan ancillaries (see ServerBootstrap).
     // Held as a local so the owning monitors (monitor/guard/powerMonitor)

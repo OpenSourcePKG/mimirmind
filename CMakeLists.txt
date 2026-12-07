@@ -408,6 +408,8 @@ add_library(mimirmind_core_common STATIC
     src/core/rune/RuneFormat.cpp
     src/core/os/MappedFile.cpp
     src/core/log/Log.cpp
+    src/core/log/LogRing.cpp
+    src/core/log/StreamCapture.cpp
     src/core/os/GovernorLock.cpp
     src/core/security/ApiKeyStore.cpp
     src/core/security/KeyHash.cpp
@@ -1590,6 +1592,7 @@ add_library(mimirmind_engine OBJECT
     src/server/SystemSampleSource.cpp
     src/server/AdminLoginSessions.cpp
     src/server/AdminModelsView.cpp
+    src/server/AdminLogsHandler.cpp
     src/server/AdminTraceHandler.cpp
     src/server/HuginClient.cpp
     src/server/ModelArchitectureJson.cpp
@@ -2110,6 +2113,7 @@ add_executable(admin_api_tests
     src/server/SystemTimeseries.cpp
     src/server/AdminLoginSessions.cpp
     src/server/AdminModelsView.cpp
+    src/server/AdminLogsHandler.cpp
     src/server/AdminTraceHandler.cpp
     src/server/HuginClient.cpp
     src/server/ModelArchitectureJson.cpp

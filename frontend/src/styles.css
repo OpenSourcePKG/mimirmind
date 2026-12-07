@@ -159,3 +159,17 @@ label.checkbox { flex-direction: row; align-items: center; gap: 8px; }
     .data-table { display: block; overflow-x: auto; }
     .modal { min-width: 0; width: calc(100vw - 32px); }
 }
+
+/* Live logs (8.34.13) */
+.log-tools { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.log-tools label { display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
+.log-tools .log-follow { flex-direction: row; align-items: center; gap: 4px; padding-bottom: 6px; }
+.log-filter { flex: 1 1 220px; min-width: 0; font: inherit; padding: 6px 8px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); color: var(--text); }
+.log-view { height: 70vh; overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 8px; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.log-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-time { color: var(--muted); margin-right: 8px; user-select: none; }
+.log-debug, .log-trace { color: var(--muted); }
+.log-warn { color: #c98a14; }
+.log-error { color: var(--danger); }
+.log-stdout { opacity: 0.9; }
+.log-marker { color: var(--muted); font-style: italic; }

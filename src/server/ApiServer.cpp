@@ -13,6 +13,7 @@
 #include "server/SystemTimeseries.hpp"
 #include "server/AdminLoginSessions.hpp"
 #include "server/AdminModelsView.hpp"
+#include "server/AdminLogsHandler.hpp"
 #include "server/AdminTraceHandler.hpp"
 #include "server/HuginClient.hpp"
 #include "server/ModelArchitectureJson.hpp"
@@ -156,6 +157,8 @@ struct ApiServer::Impl {
     // 8.34.11 — Net view traces via the Hugin daemon.
     HuginClient                           hugin;
     AdminTraceHandler                     adminTrace;
+    // 8.34.13 — live logs (engine capture + Hugin daemon).
+    AdminLogsHandler                      adminLogs;
     // 8.34.10 — process start (models load before the server listens).
     std::int64_t                          startedAt{std::chrono::duration_cast<std::chrono::seconds>(
                                               std::chrono::system_clock::now().time_since_epoch()).count()};
@@ -218,6 +221,10 @@ struct ApiServer::Impl {
                      [this](const std::string& tool, const nlohmann::json& args) {
                          return hugin.call(tool, args);
                      }},
+          adminLogs{cfg.logRing, !cfg.huginSocket.empty(),
+                    [this](const std::string& tool, const nlohmann::json& args) {
+                        return hugin.call(tool, args);
+                    }},
           statusBuilder{engine, dispatcher, requestTracker, cfg.modelId},
           chatHandler{dispatcher, requestTracker, sessions, tenantMetrics, inflightKeys, cfg},
           rerankHandler{std::move(rerankers), cfg},
@@ -680,6 +687,13 @@ struct ApiServer::Impl {
                         if (!requireAuthenticatedAdmin(res)) return;
                         sendAdmin(res, adminTrace.trace(req.body));
                     });
+        server->Get("/v1/admin/logs",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       if (!requireAuthenticatedAdmin(res)) return;
+                       sendAdmin(res, adminLogs.get(req.get_param_value("source"),
+                                                    req.get_param_value("after"),
+                                                    req.get_param_value("limit")));
+                   });
         // 8.34.7 — system load history: ?window=<seconds 60..86400, default
         // 900>&max_points=<1..2000, default 300> (buckets are averaged).
         server->Get("/v1/admin/system/timeseries",

@@ -416,7 +416,13 @@ ServerSettings parseServer(std::string_view      path,
     }
     if (j.contains("admin")) {
         const auto& aj = j["admin"];
-        checkKnownKeys(path, "server.admin", aj, {"ui", "uiDir", "hugin"});
+        checkKnownKeys(path, "server.admin", aj, {"ui", "uiDir", "hugin", "logLines"});
+        if (const auto v = readOpt<int>(path, "server.admin", aj, "logLines"); v.has_value()) {
+            if (*v < 0 || *v > 200000) {
+                throw std::runtime_error(std::string{path} + ": server.admin.logLines must be 0..200000");
+            }
+            s.admin.logLines = static_cast<std::size_t>(*v);
+        }
         if (const auto v = readOpt<bool>(path, "server.admin", aj, "ui"); v.has_value()) {
             s.admin.ui = *v;
         }

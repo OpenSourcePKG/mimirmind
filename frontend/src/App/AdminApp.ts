@@ -1,11 +1,13 @@
 import {ApiClient} from '../Api/ApiClient.js';
 import {KeyService} from '../Api/KeyService.js';
+import {LogService} from '../Api/LogService.js';
 import {SessionService} from '../Api/SessionService.js';
 import {HuginService} from '../Api/HuginService.js';
 import {ModelService} from '../Api/ModelService.js';
 import {SystemService} from '../Api/SystemService.js';
 import {AuthService} from '../Auth/AuthService.js';
 import {KeysTab} from '../Tabs/KeysTab.js';
+import {LogsTab} from '../Tabs/LogsTab.js';
 import {MemoryTab} from '../Tabs/MemoryTab.js';
 import {SessionsTab} from '../Tabs/SessionsTab.js';
 import {ModelsTab} from '../Tabs/ModelsTab.js';
@@ -32,6 +34,7 @@ export class AdminApp {
     private readonly system = new SystemService(this.api);
     private readonly models = new ModelService(this.api);
     private readonly hugin = new HuginService(this.api);
+    private readonly logs = new LogService(this.api);
 
     private readonly main: HTMLElement = Dom.byId('app');
     private readonly sessionLabel: HTMLElement = Dom.byId('session-label');
@@ -64,7 +67,8 @@ export class AdminApp {
             new ModelsTab(this.models),
             new NetViewTab(this.hugin, this.models),
             new SystemTab(this.system),
-            new MemoryTab(this.system)
+            new MemoryTab(this.system),
+            new LogsTab(this.logs)
         ]);
     }
 

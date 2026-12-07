@@ -6,6 +6,7 @@
 #include "hugin/ForwardTools.hpp"
 
 #include <cerrno>
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -49,6 +50,7 @@ std::int64_t secondsSince(std::chrono::steady_clock::time_point t) {
 McpSocketDaemon::McpSocketDaemon(McpServer& server, ForwardTools& forward, Options options)
     : _server(server), _forward(forward), _options(std::move(options)) {
     registerTools();
+    registerLogsTool();
 }
 
 void McpSocketDaemon::registerTools() {
@@ -79,6 +81,30 @@ void McpSocketDaemon::registerTools() {
                 ++_releases;
             }
             return json{{"released", was}};
+        });
+}
+
+void McpSocketDaemon::registerLogsTool() {
+    if (_options.logRing == nullptr) {
+        return;
+    }
+    _server.addTool(
+        "logs",
+        "Hugin's own log (stderr) lines with a sequence number greater than 'after' (0: the newest "
+        "'limit' lines). Pass the returned 'next' as 'after' to follow. Memory only.",
+        {{"type", "object"},
+         {"properties", {{"after", {{"type", "integer"}}}, {"limit", {{"type", "integer"}}}}}},
+        [this](const json& a) {
+            const auto after = a.value("after", std::uint64_t{0});
+            const auto limit = std::min<std::uint64_t>(a.value("limit", std::uint64_t{500}), 2000);
+            const auto page  = _options.logRing->since(after, static_cast<std::size_t>(limit));
+            json lines = json::array();
+            for (const auto& l : page.lines) {
+                lines.push_back({{"seq", l.seq}, {"t", l.timeMs},
+                                 {"stream", l.stream == 'o' ? "stdout" : "stderr"}, {"text", l.text}});
+            }
+            return json{{"lines", std::move(lines)}, {"next", page.next}, {"oldest", page.oldest},
+                        {"truncated", page.truncated}};
         });
 }
 
@@ -197,7 +223,8 @@ bool McpSocketDaemon::isStatusCall(const std::string& line) {
     if (method != "tools/call" || !msg.contains("params") || !msg["params"].is_object()) {
         return false;
     }
-    return msg["params"].value("name", std::string{}) == "engine_status";
+    const std::string tool = msg["params"].value("name", std::string{});
+    return tool == "engine_status" || tool == "logs";
 }
 
 void McpSocketDaemon::maybeRelease() {

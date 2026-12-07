@@ -2,7 +2,7 @@
 
 Operator frontend for the engine's admin API (roadmap 8.34): API keys
 (create / block / delete), token usage per key, active sessions + session
-history (metadata only), a live topology, served/loaded models with their
+history (metadata only), live logs, a live topology, served/loaded models with their
 architecture, the Net view of one prompt's run through the model, system
 load and memory breakdown.
 
@@ -74,6 +74,17 @@ after `--idle-release-seconds` without a call it drops that again. One
 trace runs at a time; a second one gets 409. Without the daemon the tab
 still draws the default chat model's shape and accepts a Hugin `trace`
 JSON file (drop it on the view).
+
+## Live logs
+
+The Logs tab follows `GET /v1/admin/logs?source=engine|hugin&after=<seq>`
+once a second. The engine tees its own stdout and stderr through a pipe
+into a ring of `server.admin.logLines` lines (default 5000, `0` turns the
+capture off); the original output is passed on unchanged, so `docker logs`
+shows exactly what it showed before. Lines are held in memory only. The
+Hugin daemon keeps its own ring and answers through its `logs` tool (409
+while a trace runs). Like traces, the route needs auth enabled and an
+admin key.
 
 ## Security notes
 

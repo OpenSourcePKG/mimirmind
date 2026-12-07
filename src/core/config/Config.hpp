@@ -196,6 +196,9 @@ struct AdminSettings {
     /// `<binary-dir>/../share/mimirmind/admin`, `<binary-dir>/admin`.
     std::string uiDir{};
     AdminHuginSettings hugin{};
+    /// Live log view (8.34.13): stdout/stderr lines kept in memory for
+    /// GET /v1/admin/logs. 0 → no capture.
+    std::size_t logLines{5000};
 };
 
 struct ServerSettings {
