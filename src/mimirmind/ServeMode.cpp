@@ -569,6 +569,34 @@ int runServe(const CliArgs& args, const ::mimirmind::core::config::Config& cfg) 
              "mimir-key-usage.json").string();
     }
 
+    // 8.34.8 — admin web UI directory (built frontend). Config wins; else
+    // the first existing well-known location. Missing → UI not served.
+    if (cfg.server.admin.ui) {
+        std::vector<std::filesystem::path> candidates;
+        if (!cfg.server.admin.uiDir.empty()) {
+            candidates.emplace_back(cfg.server.admin.uiDir);
+        } else {
+            candidates.emplace_back("/usr/local/share/mimirmind/admin");
+            std::error_code ec;
+            const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+            if (!ec) {
+                candidates.push_back(exe.parent_path() / ".." / "share" / "mimirmind" / "admin");
+                candidates.push_back(exe.parent_path() / "admin");
+            }
+        }
+        for (const auto& dir : candidates) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(dir / "index.html", ec)) {
+                scfg.adminUiDir = std::filesystem::weakly_canonical(dir, ec).string();
+                break;
+            }
+        }
+        if (scfg.adminUiDir.empty() && !cfg.server.admin.uiDir.empty()) {
+            std::cerr << "serve: server.admin.uiDir '" << cfg.server.admin.uiDir
+                      << "' has no index.html — admin UI not served\n";
+        }
+    }
+
     // Process-wide thermal / power / fan ancillaries (see ServerBootstrap).
     // Held as a local so the owning monitors (monitor/guard/powerMonitor)
     // outlive ApiServer::run below; printServeBanner reads them via

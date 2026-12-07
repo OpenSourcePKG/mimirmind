@@ -1588,6 +1588,7 @@ add_library(mimirmind_engine OBJECT
     src/server/HostProbe.cpp
     src/server/SystemTimeseries.cpp
     src/server/SystemSampleSource.cpp
+    src/server/AdminLoginSessions.cpp
     src/server/ChatResponseBuilder.cpp
     src/server/ToolCallExtractor.cpp
     src/server/ToolCallSalvage.cpp
@@ -2102,6 +2103,7 @@ add_executable(admin_api_tests
     src/server/AdminSessionHandler.cpp
     src/server/HostProbe.cpp
     src/server/SystemTimeseries.cpp
+    src/server/AdminLoginSessions.cpp
 )
 
 target_include_directories(admin_api_tests PRIVATE tests)

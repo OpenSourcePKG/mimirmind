@@ -184,6 +184,9 @@ struct ServerConfig {
     /// buckets for the admin UI). Empty => in-memory only.
     std::string   keyUsagePath{};
 
+    /// Built admin frontend served under `/admin/` (8.34.8). Empty → no UI.
+    std::string   adminUiDir{};
+
     /// TCP port for the listener.
     std::uint16_t port{8080};
 

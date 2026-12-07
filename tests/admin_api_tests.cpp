@@ -16,6 +16,7 @@
 #include "server/AdminSessionHandler.hpp"
 #include "server/SessionTracker.hpp"
 #include "server/HostProbe.hpp"
+#include "server/AdminLoginSessions.hpp"
 #include "server/SystemTimeseries.hpp"
 #include "server/RequestAbort.hpp"
 
@@ -484,6 +485,72 @@ TEST(system_timeseries_rates_ring_and_downsampling) {
     EXPECT_EQ(ts.toJson(3600, 100)["samples"].size(), std::size_t{12});
     EXPECT_EQ(ts.toJson(10, 100)["samples"].size(), std::size_t{3});   // window filter
     EXPECT_EQ(ts.toJson(3600, 100)["samples"][11]["decode_tok_s"].get<double>(), 0.0);
+}
+
+TEST(admin_login_sessions_lifecycle) {
+    Fixture f;
+    std::int64_t now = f.now;
+    srv::AdminLoginSessions ls{f.store, srv::AdminLoginSessions::Options{}, [&now] { return now; }};
+    const auto user = f.store->create("svc", "team", false, 0);
+    EXPECT_TRUE(user.has_value());
+
+    EXPECT_TRUE(ls.login(user->secret, "10.0.0.1").error().error ==
+                srv::AdminLoginSessions::LoginError::NotAdmin);
+    EXPECT_TRUE(ls.login("nope", "10.0.0.1").error().error ==
+                srv::AdminLoginSessions::LoginError::Invalid);
+
+    auto ok = ls.login("root-secret", "10.0.0.2");
+    EXPECT_TRUE(ok.has_value());
+    EXPECT_EQ(ok->token.size(), std::size_t{64});
+    EXPECT_EQ(ok->session.expiresAt, now + 8 * 3600);
+    EXPECT_TRUE(ls.resolve(ok->token).has_value());
+    EXPECT_FALSE(ls.resolve(std::string(64, 'a')).has_value());
+    EXPECT_FALSE(ls.resolve("short").has_value());
+
+    now += 29 * 60;                                    // within idle window
+    EXPECT_TRUE(ls.resolve(ok->token).has_value());    // refreshes idle timer
+    now += 29 * 60;
+    EXPECT_TRUE(ls.resolve(ok->token).has_value());
+    now += 30 * 60;                                    // idle timeout
+    EXPECT_FALSE(ls.resolve(ok->token).has_value());
+    EXPECT_EQ(ls.sessionCount(), std::size_t{0});
+
+    auto again = ls.login("root-secret", "10.0.0.2");
+    for (int i = 0; i < 25; ++i) { now += 20 * 60; (void)ls.resolve(again->token); }
+    EXPECT_FALSE(ls.resolve(again->token).has_value()); // 8 h absolute lifetime
+
+    auto third = ls.login("root-secret", "10.0.0.2");
+    ls.logout(third->token);
+    EXPECT_FALSE(ls.resolve(third->token).has_value());
+}
+
+TEST(admin_login_ends_when_key_revoked_and_rate_limits) {
+    Fixture f;
+    std::int64_t now = f.now;
+    srv::AdminLoginSessions ls{f.store, srv::AdminLoginSessions::Options{}, [&now] { return now; }};
+    const auto second = f.store->create("ops", "default", true, 0);
+    auto s = ls.login(second->secret, "10.0.0.3");
+    EXPECT_TRUE(ls.resolve(s->token).has_value());
+    sec::KeyUpdate revoke;
+    revoke.status = sec::ApiKeyStatus::Revoked;
+    EXPECT_TRUE(f.store->update(second->key.id, revoke).has_value());
+    EXPECT_FALSE(ls.resolve(s->token).has_value());     // revoke ends the UI session
+
+    for (int i = 0; i < 5; ++i) (void)ls.login("wrong", "10.0.0.9");
+    auto blocked = ls.login("root-secret", "10.0.0.9");  // even the right key is blocked
+    EXPECT_TRUE(blocked.error().error == srv::AdminLoginSessions::LoginError::RateLimited);
+    EXPECT_TRUE(blocked.error().retryAfterSeconds > 0);
+    EXPECT_TRUE(ls.login("root-secret", "10.0.0.10").has_value());   // other address fine
+    now += 301;
+    EXPECT_TRUE(ls.login("root-secret", "10.0.0.9").has_value());    // window passed
+}
+
+TEST(cookie_value_parsing) {
+    using L = srv::AdminLoginSessions;
+    EXPECT_EQ(L::cookieValue("a=1; mimir_admin=abc; b=2", "mimir_admin"), std::string{"abc"});
+    EXPECT_EQ(L::cookieValue("mimir_admin=xyz", "mimir_admin"), std::string{"xyz"});
+    EXPECT_EQ(L::cookieValue("xmimir_admin=1; mimir_adminx=2", "mimir_admin"), std::string{});
+    EXPECT_EQ(L::cookieValue("", "mimir_admin"), std::string{});
 }
 
 int main() { return mm::test::run(); }

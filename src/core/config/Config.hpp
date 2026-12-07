@@ -177,12 +177,24 @@ struct MetricsSettings {
     std::string path{};
 };
 
+/// Admin web UI (8.34.8), served by the engine under `/admin/`.
+struct AdminUiSettings {
+    /// Serve the UI. The static files hold no secrets; every API call they
+    /// make still needs an admin login.
+    bool        ui{true};
+    /// Directory with the built frontend (`frontend/dist`). Empty → first
+    /// existing of `/usr/local/share/mimirmind/admin`,
+    /// `<binary-dir>/../share/mimirmind/admin`, `<binary-dir>/admin`.
+    std::string uiDir{};
+};
+
 struct ServerSettings {
     int             port{8080};
     LogSettings     log{};
     TlsSettings     tls{};
     AuthSettings    auth{};
     MetricsSettings metrics{};
+    AdminUiSettings admin{};
 };
 
 struct FeatureSettings {

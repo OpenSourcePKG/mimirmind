@@ -2,8 +2,11 @@
 
 /** `POST /v1/admin/login` / `GET /v1/admin/session` answer. The cookie carries the session. */
 export interface LoginResponse {
+    /** Absent when the engine runs with auth disabled. */
+    key_id?: string;
     key_name: string;
-    expires_at: string;
+    /** End of the absolute session lifetime (8 h); null when auth is off. */
+    expires_at: string | null;
 }
 
 /**

@@ -11,6 +11,8 @@
 #include "server/SessionTracker.hpp"
 #include "server/SystemSampleSource.hpp"
 #include "server/SystemTimeseries.hpp"
+#include "server/AdminLoginSessions.hpp"
+#include "server/IsoTime.hpp"
 
 #include "server/ApiHelpers.hpp"
 #include "server/ChatCompletionHandler.hpp"
@@ -144,6 +146,8 @@ struct ApiServer::Impl {
     // 8.34.7 — rolling system-load history (5 s samples, 24 h ring). After
     // requestTracker + cfg, which its sample source reads.
     SystemTimeseries                      timeseries;
+    // 8.34.5 — admin UI cookie sessions (in memory; restart logs out).
+    AdminLoginSessions                    loginSessions;
 
     // Populates /v1/system/info (static) and /v1/system/status (dynamic).
     // Owns the RAPL power baseline snapshot captured at construction.
@@ -196,6 +200,7 @@ struct ApiServer::Impl {
           adminSessions{sessions},
           timeseries{SystemSampleSource{requestTracker, cfg.batcher},
                      SystemTimeseries::Options{}},
+          loginSessions{cfg.auth.store, AdminLoginSessions::Options{}},
           statusBuilder{engine, dispatcher, requestTracker, cfg.modelId},
           chatHandler{dispatcher, requestTracker, sessions, tenantMetrics, inflightKeys, cfg},
           rerankHandler{std::move(rerankers), cfg},
@@ -287,8 +292,34 @@ struct ApiServer::Impl {
                 const std::string authHeader =
                     req.get_header_value("Authorization");
                 const std::string_view tok = bearerToken(authHeader);
-                const std::optional<core::security::ApiKey> hit =
+                std::optional<core::security::ApiKey> hit =
                     cfg.auth.store->match(tok);
+
+                // 8.34.5/8.34.8 — the static admin UI and the login route are
+                // public (the files hold no secrets; login does its own
+                // check + brute-force guard). Everything else stays gated.
+                if (!hit.has_value() && isPublicAdminPath(req)) {
+                    return HR::Unhandled;
+                }
+
+                // 8.34.5 — admin UI session cookie, accepted only on the
+                // admin/system routes. Mutating calls need the CSRF header
+                // (a cross-site form cannot set custom headers).
+                if (!hit.has_value() && cookieAuthPath(req.path)) {
+                    const std::string token = AdminLoginSessions::cookieValue(
+                        req.get_header_value("Cookie"), AdminLoginSessions::kCookieName);
+                    if (auto r = token.empty() ? std::nullopt : loginSessions.resolve(token)) {
+                        const bool safeMethod = req.method == "GET" || req.method == "HEAD";
+                        if (!safeMethod && req.get_header_value("X-Mimir-Admin") != "1") {
+                            core::security::ScopedTenant::set({}, /*isAdmin=*/false);
+                            res.set_header("Cache-Control", "no-store");
+                            sendError(res, 403, "permission_error",
+                                      "missing X-Mimir-Admin header");
+                            return HR::Handled;
+                        }
+                        hit = std::move(r->key);
+                    }
+                }
                 if (!hit.has_value()) {
                     core::security::ScopedTenant::set({}, /*isAdmin=*/false);
                     res.set_header("WWW-Authenticate",
@@ -306,6 +337,136 @@ struct ApiServer::Impl {
                 sessions.activity(hit->id, hit->name, hit->tenantId);   // 8.34.6
                 return HR::Unhandled;
             });
+    }
+
+    /// Reachable without credentials when auth is on: the static admin UI
+    /// and the login endpoint (8.34.5 / 8.34.8).
+    [[nodiscard]] bool isPublicAdminPath(const httplib::Request& req) const {
+        if (req.method == "POST" && req.path == "/v1/admin/login") return true;
+        if (cfg.adminUiDir.empty()) return false;
+        if (req.method != "GET" && req.method != "HEAD") return false;
+        return req.path == "/admin" || req.path.starts_with("/admin/");
+    }
+
+    /// Routes where the admin session cookie is accepted (never inference).
+    [[nodiscard]] static bool cookieAuthPath(std::string_view path) {
+        return path.starts_with("/v1/admin/") || path.starts_with("/v1/system/") ||
+               path == "/metrics";
+    }
+
+    [[nodiscard]] std::string sessionCookie(std::string_view value, std::int64_t maxAge) const {
+        std::string c = std::string{AdminLoginSessions::kCookieName} + "=" + std::string{value} +
+                        "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + std::to_string(maxAge);
+        if (cfg.tls.enabled) c += "; Secure";
+        return c;
+    }
+
+    // 8.34.5 — admin UI login / logout / session.
+    void installAdminLoginRoutes() {
+        server->Post("/v1/admin/login",
+                    [this](const httplib::Request& req, httplib::Response& res) {
+            res.set_header("Cache-Control", "no-store");
+            if (!cfg.auth.enabled) {
+                // Auth off (dev): every route is open; nothing to log in to.
+                sendJson(res, 200, nlohmann::json{{"key_name", "auth disabled"},
+                                                  {"expires_at", nullptr}});
+                return;
+            }
+            const auto body = nlohmann::json::parse(req.body, nullptr, false);
+            if (!body.is_object() || !body.contains("key") || !body["key"].is_string()) {
+                sendError(res, 400, "invalid_request_error", "body must be {\"key\": \"...\"}");
+                return;
+            }
+            auto r = loginSessions.login(body["key"].get<std::string>(), req.remote_addr);
+            if (!r) {
+                using E = AdminLoginSessions::LoginError;
+                switch (r.error().error) {
+                    case E::RateLimited:
+                        res.set_header("Retry-After", std::to_string(r.error().retryAfterSeconds));
+                        sendError(res, 429, "rate_limit_exceeded",
+                                  "too many failed logins, try again later");
+                        return;
+                    case E::Crypto:
+                        sendError(res, 500, "server_error", "could not create a session");
+                        return;
+                    case E::Invalid:
+                    case E::NotAdmin:
+                        MM_LOG_WARN("audit", "admin login failed from {}", req.remote_addr);
+                        // Same answer for both: do not reveal whether the key exists.
+                        sendError(res, 401, "unauthorized", "invalid admin key");
+                        return;
+                }
+            }
+            auditLog.record(r->key.id, "admin.login", r->key.id,
+                            nlohmann::json{{"remote_addr", req.remote_addr}});
+            res.set_header("Set-Cookie",
+                           sessionCookie(r->token, r->session.expiresAt - r->session.createdAt));
+            sendJson(res, 200, nlohmann::json{
+                {"key_id",     r->key.id},
+                {"key_name",   r->key.name},
+                {"expires_at", IsoTime::format(r->session.expiresAt)},
+            });
+        });
+        server->Post("/v1/admin/logout",
+                    [this](const httplib::Request& req, httplib::Response& res) {
+            const std::string token = AdminLoginSessions::cookieValue(
+                req.get_header_value("Cookie"), AdminLoginSessions::kCookieName);
+            loginSessions.logout(token);
+            res.set_header("Cache-Control", "no-store");
+            res.set_header("Set-Cookie", sessionCookie("", 0));
+            sendJson(res, 200, nlohmann::json{{"logged_out", true}});
+        });
+        server->Get("/v1/admin/session",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+            res.set_header("Cache-Control", "no-store");
+            if (!cfg.auth.enabled) {
+                sendJson(res, 200, nlohmann::json{{"key_name", "auth disabled"},
+                                                  {"expires_at", nullptr}});
+                return;
+            }
+            const std::string token = AdminLoginSessions::cookieValue(
+                req.get_header_value("Cookie"), AdminLoginSessions::kCookieName);
+            const auto r = token.empty() ? std::nullopt : loginSessions.resolve(token);
+            if (!r) {
+                sendError(res, 401, "unauthorized", "no admin session");
+                return;
+            }
+            sendJson(res, 200, nlohmann::json{
+                {"key_id",     r->key.id},
+                {"key_name",   r->key.name},
+                {"expires_at", IsoTime::format(r->session.expiresAt)},
+            });
+        });
+    }
+
+    // 8.34.8 — serve the built admin frontend under /admin/ with strict
+    // browser security headers. No-op when no UI directory was found.
+    void installAdminUi() {
+        if (cfg.adminUiDir.empty()) return;
+        if (!server->set_mount_point("/admin", cfg.adminUiDir)) {
+            MM_LOG_WARN("server", "admin UI: cannot mount {}", cfg.adminUiDir);
+            return;
+        }
+        server->Get("/admin", [](const httplib::Request&, httplib::Response& res) {
+            res.set_redirect("/admin/");
+        });
+        server->set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
+            if (req.path != "/admin" && !req.path.starts_with("/admin/")) return;
+            res.set_header("Content-Security-Policy",
+                           "default-src 'self'; img-src 'self' data:; style-src 'self' "
+                           "'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; "
+                           "form-action 'self'");
+            res.set_header("X-Frame-Options", "DENY");
+            res.set_header("X-Content-Type-Options", "nosniff");
+            res.set_header("Referrer-Policy", "no-referrer");
+            // Hashed asset names are immutable; index.html must revalidate.
+            if (req.path.starts_with("/admin/assets/")) {
+                res.set_header("Cache-Control", "public, max-age=31536000, immutable");
+            } else {
+                res.set_header("Cache-Control", "no-cache");
+            }
+        });
+        MM_LOG_INFO("server", "admin UI served from {} at /admin/", cfg.adminUiDir);
     }
 
     // 8.20 — declare the server-level Prometheus families (counters/histograms
@@ -402,6 +563,8 @@ struct ApiServer::Impl {
 
     void installRoutes() {
         installAuthHook();   // pre-routing: runs before every route match
+        installAdminLoginRoutes();
+        installAdminUi();
         registerServerMetrics();   // 8.20 — declare families + gauges once
         server->Get("/health", [this](const httplib::Request& req,
                                      httplib::Response&       res) {

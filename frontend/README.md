@@ -39,13 +39,26 @@ npm run build               # typecheck + dist/
 ```
 
 The engine serves `dist/` under `/admin/` (8.34.8), so the UI talks to
-the API same-origin and the admin session cookie needs no CORS.
+the API same-origin and the admin session cookie needs no CORS. It looks
+for the build in `server.admin.uiDir`, else in
+`/usr/local/share/mimirmind/admin` (where the Docker image puts it),
+`<binary-dir>/../share/mimirmind/admin` or `<binary-dir>/admin`.
+`server.admin.ui: false` turns the UI off.
 
 ## Security notes
 
-- The admin key is never written to browser storage. With the engine's
-  login route (8.34.5) it is exchanged for an HttpOnly session cookie;
-  without it the key is held in memory only and a reload signs out.
-- Mutating calls send `X-Mimir-Admin: 1` (CSRF guard on the engine side).
+- The admin key is never written to browser storage. `POST /v1/admin/login`
+  exchanges it for an HttpOnly, SameSite=Strict session cookie (8 h
+  absolute, 30 min idle, in engine memory only — a restart signs out).
+  Revoking or demoting the key ends its sessions. Five failed logins
+  from one address within 5 minutes block that address (429).
+  Engines without the login route fall back to holding the key in
+  memory as a bearer token; a reload signs out.
+- The cookie is only accepted on `/v1/admin/*`, `/v1/system/*` and
+  `/metrics`, never on inference routes.
+- Mutating calls send `X-Mimir-Admin: 1`; the engine rejects cookie
+  requests without it (CSRF guard).
+- The engine sends a strict Content-Security-Policy, `X-Frame-Options:
+  DENY` and `nosniff` for everything under `/admin/`.
 - All engine strings are inserted as text nodes, never as HTML.
 - No sourcemaps in the production build.

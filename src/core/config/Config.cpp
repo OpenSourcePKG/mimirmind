@@ -346,7 +346,7 @@ ModelEntry parseModel(std::string_view      path,
 
 ServerSettings parseServer(std::string_view      path,
                            const nlohmann::json& j) {
-    checkKnownKeys(path, "server", j, {"port", "log", "tls", "auth", "metrics"});
+    checkKnownKeys(path, "server", j, {"port", "log", "tls", "auth", "metrics", "admin"});
     ServerSettings s{};
     if (const auto v = readOpt<int>(path, "server", j, "port"); v.has_value()) {
         if (*v <= 0 || *v > 65535) {
@@ -412,6 +412,16 @@ ServerSettings parseServer(std::string_view      path,
         }
         if (const auto v = readOpt<std::string>(path, "server.metrics", mj, "path"); v.has_value()) {
             s.metrics.path = *v;
+        }
+    }
+    if (j.contains("admin")) {
+        const auto& aj = j["admin"];
+        checkKnownKeys(path, "server.admin", aj, {"ui", "uiDir"});
+        if (const auto v = readOpt<bool>(path, "server.admin", aj, "ui"); v.has_value()) {
+            s.admin.ui = *v;
+        }
+        if (const auto v = readOpt<std::string>(path, "server.admin", aj, "uiDir"); v.has_value()) {
+            s.admin.uiDir = *v;
         }
     }
     return s;

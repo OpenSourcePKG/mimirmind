@@ -8,7 +8,8 @@
 #                  bind-mounted from the host, builds land in ./build/.
 #   2. build    — extends builder, COPYs source, runs cmake. Only used
 #                  internally to produce the runtime image.
-#   3. runtime  — minimal Intel Level-Zero runtime + the produced binary.
+#   3. runtime  — minimal Intel Level-Zero runtime + the produced binary
+#                  (+ the admin UI from the `frontend` stage).
 #                  Runs on any host (or privileged LXC) with an Intel
 #                  iGPU exposed through /dev/dri.
 #
@@ -22,6 +23,17 @@
 #   docker compose build mimirmind
 #   docker compose run --rm mimirmind         # M1 smoke test
 #
+
+# ============================================================================
+# Admin UI (roadmap 8.34.8) — Vite + TypeScript build of frontend/. Only the
+# static dist/ goes into the runtime image (served by the engine at /admin/).
+# ============================================================================
+FROM node:22.12.0-alpine AS frontend
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
 
 # ============================================================================
 # Stage 1 — Builder (toolchain only, source is NOT copied in)
@@ -269,6 +281,8 @@ COPY --from=build /src/build/spv              /usr/local/share/mimirmind/spv
 # actual runtime config comes in through a bind-mount at
 # /etc/mimirmind/config.json (see docker-compose.server.yml).
 COPY --from=build /src/config.example.json    /usr/local/share/mimirmind/config.example.json
+# Admin web UI (8.34.8) — ServeMode finds it here by default.
+COPY --from=frontend /frontend/dist           /usr/local/share/mimirmind/admin
 
 # llama.cpp parity-test oracle: binaries + their shared libs.
 COPY --from=llamacpp /llamacpp/build/bin/llama-cli           /usr/local/bin/llama-cli

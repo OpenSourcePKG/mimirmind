@@ -17,4 +17,6 @@ compile_commands.json
 doc/
 README.md
 CLAUDE.md
-.mcp.jsonfrontend/node_modules/
+.mcp.json
+frontend/node_modules/
+frontend/dist/
