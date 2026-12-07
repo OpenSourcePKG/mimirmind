@@ -62,6 +62,23 @@ std::vector<SystemOneHandler::ModelInfo> SystemOneHandler::listModels() const {
     return out;
 }
 
+std::vector<ResidentModelMemory> SystemOneHandler::residentModelsMemory() const {
+    std::vector<ResidentModelMemory> out;
+    out.reserve(_slots.size());
+    for (const auto& s : _slots) {
+        ResidentModelMemory m{};
+        m.id               = s.id;
+        m.title            = s.title.empty() ? s.id : s.title;
+        m.isDefault        = false;
+        m.weightBytes      = s.engine != nullptr ? s.engine->weightBytes() : 0;
+        m.servingActive    = false;   // encoder + head, no KV cache
+        m.role             = "systemone";
+        m.inGenerativePool = false;
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
 void SystemOneHandler::handle(const httplib::Request& req, httplib::Response& res) {
     // ordered_json so a choice question's `criteria` keeps its request order —
     // the sequential option layout is order-sensitive (upstream parallel_layout note).

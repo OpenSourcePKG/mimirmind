@@ -4,6 +4,7 @@
 #pragma once
 
 #include "server/ApiServer.hpp"
+#include "server/ModelProvider.hpp"   // ResidentModelMemory
 
 #include <httplib.h>
 
@@ -52,6 +53,9 @@ public:
         std::string title;
     };
     [[nodiscard]] std::vector<ModelInfo> listModels() const;
+
+    /// Per-model memory for GET /v1/system/memory and the admin models view.
+    [[nodiscard]] std::vector<ResidentModelMemory> residentModelsMemory() const;
 
 private:
     struct Slot {

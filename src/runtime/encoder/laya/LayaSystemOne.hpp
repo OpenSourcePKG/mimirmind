@@ -67,6 +67,9 @@ public:
 
     [[nodiscard]] Answer decide(std::string_view state, const Question& q);
 
+    /// Uploaded weight bytes: encoder backbone + decision head (memory reporting).
+    [[nodiscard]] std::size_t weightBytes() const noexcept { return _model.weightBytes() + _head.weightBytes(); }
+
     /// Render a question's option texts (label-index order), as upstream render_options.
     [[nodiscard]] static std::vector<std::string> renderOptions(const Question& q);
 

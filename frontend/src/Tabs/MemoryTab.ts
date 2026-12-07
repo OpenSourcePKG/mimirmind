@@ -100,7 +100,7 @@ export class MemoryTab extends Tab {
                 text: `${Format.bytes(v.live_bytes)}  ·  peak ${Format.bytes(v.peak_bytes)}`
             }))),
             device !== undefined && total > device
-                ? W.note('The tracked total exceeds device memory, so not all of it is backed by device pages at the same time — the device meter above shows actual use.')
+                ? W.note('The tracked total exceeds device memory: categories count what was allocated, and on unified memory (GB10) pages are committed only when first used. The KV cache reserves every serving slot for the full context up front; the device meter above shows what is really in use.')
                 : null,
             ext?.available === true
                 ? W.note(`Outside the allocator: ${Format.bytes(ext.bytes)}${ext.note === undefined ? '' : ` — ${ext.note}`}`)

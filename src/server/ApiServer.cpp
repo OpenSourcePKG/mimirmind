@@ -956,6 +956,7 @@ struct ApiServer::Impl {
         for (auto& m : rerankHandler.residentModelsMemory()) v.push_back(std::move(m));
         for (auto& m : embeddingsHandler.residentModelsMemory()) v.push_back(std::move(m));
         for (auto& m : decideHandler.residentModelsMemory()) v.push_back(std::move(m));
+        for (auto& m : systemOneHandler.residentModelsMemory()) v.push_back(std::move(m));
         return v;
     }
 
