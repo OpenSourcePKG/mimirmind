@@ -26,6 +26,7 @@ export class TimeChartCard<S extends {t: string}> {
         this.chart = new TimeSeriesChart(plot, {
             title, format, theme: ColorScheme.current(), navigator: false, zoom: true
         });
+        ColorScheme.watch((scheme) => this.chart.setTheme(scheme));
     }
 
     public update(samples: S[]): void {

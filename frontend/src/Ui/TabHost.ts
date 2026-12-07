@@ -1,10 +1,11 @@
 import {Dom} from './Dom.js';
+import {Icons} from './Icons.js';
 import type {Tab} from './Tab.js';
 
-/** Tab bar + panels. Remembers the last tab in the URL hash. */
+/** Side navigation (a scrollable bar on narrow screens) + panels. Remembers the last tab in the URL hash. */
 export class TabHost {
 
-    private readonly bar: HTMLElement = Dom.el('div', {class: 'tabs', role: 'tablist'});
+    private readonly bar: HTMLElement = Dom.el('nav', {class: 'tabs', role: 'tablist', 'aria-label': 'Sections'});
     private readonly panels: HTMLElement = Dom.el('div', {class: 'tab-panels'});
     private readonly buttons = new Map<string, HTMLButtonElement>();
     private active: Tab | null = null;
@@ -18,8 +19,9 @@ export class TabHost {
                 class: 'tab-btn',
                 role: 'tab',
                 'aria-controls': `tab-panel-${tab.id}`,
-                'aria-selected': 'false'
-            }, tab.title);
+                'aria-selected': 'false',
+                title: tab.title
+            }, Icons.get(tab.id), Dom.el('span', {class: 'tab-label'}, tab.title));
 
             btn.addEventListener('click', () => this.select(tab.id));
             this.buttons.set(tab.id, btn);
@@ -27,7 +29,7 @@ export class TabHost {
             this.panels.append(tab.mount());
         }
 
-        root.replaceChildren(this.bar, this.panels);
+        root.replaceChildren(Dom.el('div', {class: 'shell'}, this.bar, this.panels));
     }
 
     /** Show the tab from the URL hash, or the first one. */

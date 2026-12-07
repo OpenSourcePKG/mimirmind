@@ -16,7 +16,9 @@ import {SystemTab} from '../Tabs/SystemTab.js';
 import {TopologyTab} from '../Tabs/TopologyTab.js';
 import {UsageTab} from '../Tabs/UsageTab.js';
 import type {AuthState} from '../Types/AuthTypes.js';
+import {ColorScheme} from '../Ui/ColorScheme.js';
 import {Dom} from '../Ui/Dom.js';
+import {Icons} from '../Ui/Icons.js';
 import {LoginView} from '../Ui/LoginView.js';
 import {TabHost} from '../Ui/TabHost.js';
 
@@ -39,6 +41,7 @@ export class AdminApp {
     private readonly main: HTMLElement = Dom.byId('app');
     private readonly sessionLabel: HTMLElement = Dom.byId('session-label');
     private readonly logoutBtn: HTMLButtonElement = Dom.byId<HTMLButtonElement>('logout-btn');
+    private readonly themeBtn: HTMLButtonElement = Dom.byId<HTMLButtonElement>('theme-btn');
     private readonly login = new LoginView((key) => this.onLogin(key));
     private tabHost: TabHost | null = null;
 
@@ -48,6 +51,12 @@ export class AdminApp {
             this.showLogin();
         });
         this.logoutBtn.addEventListener('click', () => void this.onLogout());
+        this.logoutBtn.prepend(Icons.get('logout', 15));
+        this.showTheme();
+        this.themeBtn.addEventListener('click', () => {
+            ColorScheme.cycle();
+            this.showTheme();
+        });
 
         const resumed = await this.auth.resume();
 
@@ -79,6 +88,15 @@ export class AdminApp {
     private async onLogout(): Promise<void> {
         await this.auth.logout();
         this.showLogin();
+    }
+
+    private showTheme(): void {
+        const pref = ColorScheme.preference();
+        const label = pref === 'auto' ? 'Theme: system' : pref === 'light' ? 'Theme: light' : 'Theme: dark';
+
+        this.themeBtn.replaceChildren(Icons.get(pref === 'auto' ? 'auto' : pref === 'light' ? 'sun' : 'moon', 17));
+        this.themeBtn.title = label;
+        this.themeBtn.setAttribute('aria-label', label);
     }
 
     private showLogin(): void {

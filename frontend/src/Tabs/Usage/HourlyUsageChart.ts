@@ -17,6 +17,7 @@ export class HourlyUsageChart {
 
         this.element = Dom.el('figure', {class: 'ts-card'}, plot);
         this.chart = new BarChart(plot, {mode: 'stacked', theme: ColorScheme.current(), format: Format.int, legend: true});
+        ColorScheme.watch((scheme) => this.chart.setTheme(scheme));
     }
 
     public update(usage: KeyUsageResponse): void {

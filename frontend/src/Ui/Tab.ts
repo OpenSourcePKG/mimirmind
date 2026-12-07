@@ -1,5 +1,6 @@
 import {ApiError} from '../Api/ApiError.js';
 import {Dom} from './Dom.js';
+import {Icons} from './Icons.js';
 
 /**
  * Base class for one dashboard tab. TabHost owns the button + panel; the
@@ -25,6 +26,8 @@ export abstract class Tab {
     /** Build the panel once (header + error box + body). Called by TabHost. */
     public mount(): HTMLElement {
         const refresh = Dom.button('Refresh', 'secondary', () => void this.refresh());
+
+        refresh.prepend(Icons.get('refresh', 15));
         const header = Dom.el('div', {class: 'tab-header'}, Dom.el('h2', {}, this.title), ...this.headerActions(), refresh);
 
         this.panel.id = `tab-panel-${this.id}`;

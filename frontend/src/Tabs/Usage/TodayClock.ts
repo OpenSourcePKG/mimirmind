@@ -1,6 +1,7 @@
 import {DayClock, paletteColor} from 'jsngraph/widget';
 import type {KeyService} from '../../Api/KeyService.js';
 import type {ApiKeyEntry} from '../../Types/KeyTypes.js';
+import {ColorScheme} from '../../Ui/ColorScheme.js';
 import {Dom} from '../../Ui/Dom.js';
 import {UsageClockItems} from './UsageClockItems.js';
 
@@ -26,7 +27,10 @@ export class TodayClock {
         const items = UsageClockItems.build(usedToday, usage, now, paletteColor);
 
         if (this.clock === null) {
-            this.clock = new DayClock(this.dial, {theme: 'auto', live: true, nowLabel: 'Now', size: 300});
+            const clock = new DayClock(this.dial, {theme: ColorScheme.current(), live: true, nowLabel: 'Now', size: 300});
+
+            this.clock = clock;
+            ColorScheme.watch((scheme) => clock.setTheme(scheme));
         }
 
         this.clock.setItems(items);
