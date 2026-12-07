@@ -43,6 +43,8 @@ struct ChatStreamState {
     // different pool thread where the thread_local ScopedTenant no longer
     // holds this request's label.
     std::string                   tenantId;
+    // 8.34.4 — API key id for per-key usage booking (empty when auth is off).
+    std::string                   keyId;
     // 8.34.3 — per-key in-flight registration; carries the abort signal
     // for an admin revoke with abortInFlight. Null only in tests.
     std::shared_ptr<InflightKeyRegistry::Ticket> ticket{};

@@ -11,6 +11,8 @@ export interface KeyUsageSummary {
     prompt_tokens: number;
     completion_tokens: number;
     errors: number;
+    /** 429 quota + 503 overload sheds. */
+    rejected: number;
 }
 
 /** One API key as listed by `GET /v1/admin/keys`. Never carries the secret. */
@@ -30,8 +32,8 @@ export interface ApiKeyEntry {
     expires_at?: string | null;
     /** Chat requests of this key running right now. */
     inflight_requests?: number;
-    /** Per-key usage totals (8.34.4). */
-    usage?: KeyUsageSummary;
+    /** Per-key usage totals (8.34.4); null until the key was first used. */
+    usage?: KeyUsageSummary | null;
 }
 
 /** `POST /v1/admin/keys` body. */
@@ -71,10 +73,11 @@ export interface KeyUsageBucket {
     requests: number;
 }
 
-/** `GET /v1/admin/keys/{id}/usage`. */
+/** `GET /v1/admin/keys/{id}/usage?hours=N` (default 168, max 720). */
 export interface KeyUsageResponse {
     key_id: string;
-    total: KeyUsageSummary;
+    hours: number;
+    total: KeyUsageSummary & {energy_joules: number; last_used_at: string | null};
     /** Hourly buckets, oldest first. */
     buckets: KeyUsageBucket[];
 }

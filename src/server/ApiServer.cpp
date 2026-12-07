@@ -6,6 +6,7 @@
 #include "server/AdminAuditLog.hpp"
 #include "server/AdminKeyHandler.hpp"
 #include "server/InflightKeyRegistry.hpp"
+#include "server/KeyUsageMetrics.hpp"
 
 #include "server/ApiHelpers.hpp"
 #include "server/ChatCompletionHandler.hpp"
@@ -120,6 +121,9 @@ struct ApiServer::Impl {
     // Per-tenant (per-API-key) usage accounting for /v1/admin/tenants +
     // /metrics. Loads persisted totals + starts its flush thread on ctor;
     // declared before chatHandler because the handler binds it by reference.
+    // 8.34.4 — per-API-key usage (totals + hourly buckets). Declared before
+    // tenantMetrics, which forwards every outcome with a key id to it.
+    KeyUsageMetrics                       keyUsage;
     TenantMetrics                         tenantMetrics;
 
     // 8.34.3 — in-flight chat requests per API key id (admin revoke with
@@ -172,9 +176,10 @@ struct ApiServer::Impl {
                      c.speculativeTargetId, c.speculative},
           engine{dispatcher.defaultEnginePtr()},
           cfg{std::move(c)},
+          keyUsage{cfg.keyUsagePath},
           tenantMetrics{cfg.tenantMetricsPath},
           auditLog{cfg.auth.auditPath},
-          adminKeys{cfg.auth.store, inflightKeys, auditLog},
+          adminKeys{cfg.auth.store, inflightKeys, auditLog, keyUsage},
           statusBuilder{engine, dispatcher, requestTracker, cfg.modelId},
           chatHandler{dispatcher, requestTracker, tenantMetrics, inflightKeys, cfg},
           rerankHandler{std::move(rerankers), cfg},
@@ -190,6 +195,7 @@ struct ApiServer::Impl {
         // eager default+extras first and falls back to the provider for
         // anything else (see RequestDispatcher::resolveTarget).
         dispatcher.setModelProvider(cfg.modelProvider);
+        tenantMetrics.attachKeyUsage(&keyUsage);
         // GET /v1/system/memory enumerates the non-pool encoder engines
         // (embedding/rerank) per-model alongside chat. Wired here (not at
         // statusBuilder construction) because the handlers are constructed
@@ -280,6 +286,7 @@ struct ApiServer::Impl {
                 // request on this pool thread. Per-tenant serving admission
                 // reads the label; the operator-only routes read isAdmin.
                 core::security::ScopedTenant::set(hit->tenantId, hit->isAdmin, hit->id);
+                keyUsage.touch(hit->id);   // 8.34.4 last_used_at, any route
                 return HR::Unhandled;
             });
     }
@@ -434,6 +441,12 @@ struct ApiServer::Impl {
                              req.matches[1].str(), req.body,
                              core::security::ScopedTenant::activeKeyId()));
                      });
+        server->Get(R"(/v1/admin/keys/([A-Za-z0-9]{1,32})/usage)",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       sendAdmin(res, adminKeys.usage(
+                           req.matches[1].str(), req.get_param_value("hours")));
+                   });
         server->Delete(R"(/v1/admin/keys/([A-Za-z0-9]{1,32}))",
                       [this](const httplib::Request& req, httplib::Response& res) {
                           if (!requireAdmin(res)) return;

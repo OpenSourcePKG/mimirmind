@@ -776,7 +776,8 @@ void ChatCompletionHandler::handle(const httplib::Request& req,
             MM_LOG_INFO("server",
                         "thermal refusal: {}", e.what());
             _metrics.recordOverloadRejected(
-                core::security::ScopedTenant::active());
+                core::security::ScopedTenant::active(),
+                core::security::ScopedTenant::activeKeyId());
             res.set_header("Retry-After", "10");
             sendError(res, 503, "service_unavailable", e.what());
             return;
@@ -799,7 +800,8 @@ void ChatCompletionHandler::handle(const httplib::Request& req,
         MM_LOG_WARN("server",
                     "serving overloaded ({}/{} in flight) — shedding with 503",
                     _cfg.batcher->inflight(), _cfg.batcher->maxInflight());
-        _metrics.recordOverloadRejected(core::security::ScopedTenant::active());
+        _metrics.recordOverloadRejected(core::security::ScopedTenant::active(),
+                                        core::security::ScopedTenant::activeKeyId());
         res.set_header("Retry-After", "1");
         sendError(res, 503, "service_unavailable",
                   "server overloaded: too many concurrent requests");
@@ -819,7 +821,8 @@ void ChatCompletionHandler::handle(const httplib::Request& req,
                         "with 429",
                         tenant, _cfg.batcher->inflightForTenant(tenant),
                         _cfg.batcher->maxInflightPerTenant());
-            _metrics.recordQuotaRejected(tenant);
+            _metrics.recordQuotaRejected(
+                tenant, core::security::ScopedTenant::activeKeyId());
             res.set_header("Retry-After", "1");
             sendError(res, 429, "rate_limit_exceeded",
                       "tenant quota exceeded: too many concurrent requests "
@@ -857,10 +860,11 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
     // per-tenant usage metrics recorded at each outcome below. Same thread
     // start-to-finish on the blocking path, so the thread_local is stable.
     const std::string tenant = core::security::ScopedTenant::active();
+    const std::string keyId  = core::security::ScopedTenant::activeKeyId();
 
     // 8.34.3 — register with the per-key in-flight registry so an admin who
     // revokes this key with abortInFlight can stop the request mid-flight.
-    const auto ticket = _inflight.enter(core::security::ScopedTenant::activeKeyId());
+    const auto ticket = _inflight.enter(keyId);
 
     runtime::GenerateStats stats;
     std::vector<std::int32_t> generated;
@@ -955,19 +959,19 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
                                       &ticket->abort());
         } catch (const runtime::serving::ServingTenantQuotaError& e) {
             // Per-tenant fairness shed, not a bug: retryable 429.
-            _metrics.recordQuotaRejected(tenant);
+            _metrics.recordQuotaRejected(tenant, keyId);
             res.set_header("Retry-After", "1");
             sendError(res, 429, "rate_limit_exceeded", e.what());
             return;
         } catch (const runtime::serving::ServingOverloadedError& e) {
             // Load shedding, not a bug: retryable 503.
-            _metrics.recordOverloadRejected(tenant);
+            _metrics.recordOverloadRejected(tenant, keyId);
             res.set_header("Retry-After", "1");
             sendError(res, 503, "service_unavailable", e.what());
             return;
         } catch (const std::exception& e) {
             MM_LOG_ERROR("server", "batcher generate failed: {}", e.what());
-            _metrics.recordError(tenant);
+            _metrics.recordError(tenant, keyId);
             sendError(res, 500, "server_error",
                       std::string{"generate: "} + e.what());
             return;
@@ -995,7 +999,7 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
         } catch (const runtime::ThermalLimitExceeded& e) {
             MM_LOG_INFO("server",
                         "thermal refusal at engine entry: {}", e.what());
-            _metrics.recordOverloadRejected(tenant);
+            _metrics.recordOverloadRejected(tenant, keyId);
             res.set_header("Retry-After", "10");
             sendError(res, 503, "service_unavailable", e.what());
             return;
@@ -1007,7 +1011,7 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
             // exit for a clean supervisor restart instead of limping on a dead
             // context. Recoverable errors fall through to the 500 below.
             runtime::guardCudaPoison("single-session generate()", e.what());
-            _metrics.recordError(tenant);
+            _metrics.recordError(tenant, keyId);
             sendError(res, 500, "server_error",
                       std::string{"generate: "} + e.what());
             return;
@@ -1311,21 +1315,21 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
     for (std::size_t ci = 0; ci < extraReqs.size(); ++ci) {
         auto toks = extraReqs[ci]->waitAll();
         if (extraReqs[ci]->tenantQuotaExceeded) {
-            _metrics.recordQuotaRejected(tenant);
+            _metrics.recordQuotaRejected(tenant, keyId);
             res.set_header("Retry-After", "1");
             sendError(res, 429, "rate_limit_exceeded",
                       "tenant quota exceeded while expanding n choices");
             return;
         }
         if (extraReqs[ci]->overloaded) {
-            _metrics.recordOverloadRejected(tenant);
+            _metrics.recordOverloadRejected(tenant, keyId);
             res.set_header("Retry-After", "1");
             sendError(res, 503, "service_unavailable",
                       "server overloaded while expanding n choices");
             return;
         }
         if (!extraReqs[ci]->error.empty()) {
-            _metrics.recordError(tenant);
+            _metrics.recordError(tenant, keyId);
             sendError(res, 500, "server_error",
                       "n-choice generation failed: " + extraReqs[ci]->error);
             return;
@@ -1369,7 +1373,7 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
 
     _metrics.recordSuccess(tenant, promptIds.size(), visible.size(),
                            stats.packageJoules, stats.prefillMs, stats.decodeMs,
-                           echoModel);
+                           echoModel, keyId);
     sendJson(res, 200, response);
 }
 
@@ -1444,7 +1448,8 @@ void ChatCompletionHandler::handleStream(const ChatRequest& cr,
     state->tenantId  = core::security::ScopedTenant::active();
     // 8.34.3 — lives as long as the SSE provider state (the handler returns
     // before the stream runs), so the request stays abortable throughout.
-    state->ticket    = _inflight.enter(core::security::ScopedTenant::activeKeyId());
+    state->keyId     = core::security::ScopedTenant::activeKeyId();
+    state->ticket    = _inflight.enter(state->keyId);
     state->includeUsage = cr.includeUsage;
     state->toolCallsEnabled = !cr.tools.empty() && cr.toolChoice != "none";
     state->toolFormat       = model::ChatTemplate::toolFormatFromArch(
@@ -1866,13 +1871,13 @@ bool ChatCompletionHandler::runStreamSession(
                                                   : nullptr);
                 } catch (const runtime::serving::ServingTenantQuotaError& e) {
                     // Race-path 429 (pre-check in handle() sheds the rest).
-                    this->_metrics.recordQuotaRejected(state->tenantId);
+                    this->_metrics.recordQuotaRejected(state->tenantId, state->keyId);
                     errorMessage = e.what();
                 } catch (const runtime::serving::ServingOverloadedError& e) {
-                    this->_metrics.recordOverloadRejected(state->tenantId);
+                    this->_metrics.recordOverloadRejected(state->tenantId, state->keyId);
                     errorMessage = e.what();
                 } catch (const std::exception& e) {
-                    this->_metrics.recordError(state->tenantId);
+                    this->_metrics.recordError(state->tenantId, state->keyId);
                     errorMessage = e.what();
                 }
             } else {
@@ -1892,7 +1897,7 @@ bool ChatCompletionHandler::runStreamSession(
                                                     onPrefillProgress);
                     }
                 } catch (const std::exception& e) {
-                    this->_metrics.recordError(state->tenantId);
+                    this->_metrics.recordError(state->tenantId, state->keyId);
                     errorMessage = e.what();
                 }
             }
@@ -2204,7 +2209,7 @@ bool ChatCompletionHandler::runStreamSession(
             this->_metrics.recordSuccess(
                 state->tenantId, state->promptIds.size(), emittedTokens,
                 stats.packageJoules, stats.prefillMs, stats.decodeMs,
-                state->echoModel);
+                state->echoModel, state->keyId);
 
             sink.done();
             return false;

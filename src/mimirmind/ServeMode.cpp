@@ -562,6 +562,10 @@ int runServe(const CliArgs& args, const ::mimirmind::core::config::Config& cfg) 
             cfg.server.metrics.path.empty()
                 ? (secDir / "mimir-tenant-metrics.json").string()
                 : cfg.server.metrics.path;
+        // 8.34.4 — per-key usage next to the tenant metrics file.
+        scfg.keyUsagePath =
+            (std::filesystem::path{scfg.tenantMetricsPath}.parent_path() /
+             "mimir-key-usage.json").string();
     }
 
     // Process-wide thermal / power / fan ancillaries (see ServerBootstrap).

@@ -178,6 +178,10 @@ struct ServerConfig {
     /// `server.metrics.enabled` is false).
     std::string   tenantMetricsPath{};
 
+    /// Persistence file for per-API-key usage (8.34.4: totals + hourly
+    /// buckets for the admin UI). Empty => in-memory only.
+    std::string   keyUsagePath{};
+
     /// TCP port for the listener.
     std::uint16_t port{8080};
 

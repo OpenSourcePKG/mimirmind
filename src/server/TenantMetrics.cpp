@@ -3,6 +3,8 @@
 
 #include "server/TenantMetrics.hpp"
 
+#include "server/KeyUsageMetrics.hpp"
+
 #include "runtime/serving/ContinuousBatcher.hpp"
 #include "runtime/serving/MetricsRegistry.hpp"
 #include "core/log/Log.hpp"
@@ -92,7 +94,11 @@ void TenantMetrics::recordSuccess(const std::string& tenant,
                                   std::uint64_t promptTokens,
                                   std::uint64_t completionTokens,
                                   double energyJoules, double prefillMs,
-                                  double decodeMs, const std::string& model) {
+                                  double decodeMs, const std::string& model,
+                                  const std::string& keyId) {
+    if (_keyUsage != nullptr) {
+        _keyUsage->recordSuccess(keyId, promptTokens, completionTokens, energyJoules);
+    }
     {
         std::lock_guard<std::mutex> lk(_mtx);
         TenantStat& s = touchLocked(tenant);
@@ -130,7 +136,8 @@ void TenantMetrics::recordSuccess(const std::string& tenant,
     }
 }
 
-void TenantMetrics::recordQuotaRejected(const std::string& tenant) {
+void TenantMetrics::recordQuotaRejected(const std::string& tenant, const std::string& keyId) {
+    if (_keyUsage != nullptr) _keyUsage->recordRejected(keyId);
     {
         std::lock_guard<std::mutex> lk(_mtx);
         touchLocked(tenant).rejected_quota += 1;
@@ -140,7 +147,8 @@ void TenantMetrics::recordQuotaRejected(const std::string& tenant) {
         "mimirmind_requests_total", 1.0, {{"status", "rejected_quota"}});
 }
 
-void TenantMetrics::recordOverloadRejected(const std::string& tenant) {
+void TenantMetrics::recordOverloadRejected(const std::string& tenant, const std::string& keyId) {
+    if (_keyUsage != nullptr) _keyUsage->recordRejected(keyId);
     {
         std::lock_guard<std::mutex> lk(_mtx);
         touchLocked(tenant).rejected_overload += 1;
@@ -150,7 +158,8 @@ void TenantMetrics::recordOverloadRejected(const std::string& tenant) {
         "mimirmind_requests_total", 1.0, {{"status", "rejected_overload"}});
 }
 
-void TenantMetrics::recordError(const std::string& tenant) {
+void TenantMetrics::recordError(const std::string& tenant, const std::string& keyId) {
+    if (_keyUsage != nullptr) _keyUsage->recordError(keyId);
     {
         std::lock_guard<std::mutex> lk(_mtx);
         touchLocked(tenant).errors += 1;

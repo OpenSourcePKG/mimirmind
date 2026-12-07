@@ -12,6 +12,7 @@
 #include "server/AdminKeyHandler.hpp"
 #include "server/InflightKeyRegistry.hpp"
 #include "server/IsoTime.hpp"
+#include "server/KeyUsageMetrics.hpp"
 #include "server/RequestAbort.hpp"
 
 #include <nlohmann/json.hpp>
@@ -37,7 +38,9 @@ struct Fixture {
     std::shared_ptr<sec::ApiKeyStore> store = std::make_shared<sec::ApiKeyStore>();
     srv::InflightKeyRegistry          inflight;
     srv::AdminAuditLog                audit;
-    srv::AdminKeyHandler              handler{store, inflight, audit};
+    std::int64_t                      now = 1796670000;   // 2026-12-07T19:00:00Z
+    srv::KeyUsageMetrics              usage{{}, [this] { return now; }};
+    srv::AdminKeyHandler              handler{store, inflight, audit, usage};
     std::string                       adminId;
 
     Fixture() {
@@ -204,7 +207,8 @@ TEST(audit_log_records_actor_without_secrets) {
         store->addPinned({"root", "root-secret", "default", true});
         srv::InflightKeyRegistry reg;
         srv::AdminAuditLog       audit{path};
-        srv::AdminKeyHandler     handler{store, reg, audit};
+        srv::KeyUsageMetrics     usage;
+        srv::AdminKeyHandler     handler{store, reg, audit, usage};
         auto c = handler.create(json{{"name", "svc"}}.dump(), "kactor");
         const std::string id = c.body["key"]["id"].get<std::string>();
         (void)handler.update(id, json{{"status", "revoked"}, {"abort_in_flight", true}}.dump(), "kactor");
@@ -223,6 +227,86 @@ TEST(audit_log_records_actor_without_secrets) {
         EXPECT_TRUE(l1.find(c.body["secret"].get<std::string>()) == std::string::npos);
     }
     std::filesystem::remove(path);
+}
+
+TEST(key_usage_totals_and_hourly_buckets) {
+    std::int64_t now = 1796670000;
+    srv::KeyUsageMetrics m{{}, [&now] { return now; }};
+    m.recordSuccess("kA", 100, 20, 1.5);
+    m.recordSuccess("kA", 50, 10, 0.5);
+    m.recordError("kA");
+    m.recordRejected("kA");
+    m.recordSuccess("", 999, 999, 0);   // auth off: ignored
+    now += 2 * 3600;                    // two hours later
+    m.recordSuccess("kA", 7, 3, 0);
+    m.touch("kA");
+
+    const auto t = m.totals("kA");
+    EXPECT_TRUE(t.has_value());
+    EXPECT_EQ(t->requests, std::uint64_t{3});
+    EXPECT_EQ(t->prompt_tokens, std::uint64_t{157});
+    EXPECT_EQ(t->completion_tokens, std::uint64_t{33});
+    EXPECT_EQ(t->errors, std::uint64_t{1});
+    EXPECT_EQ(t->rejected, std::uint64_t{1});
+    EXPECT_EQ(t->last_used_at, now);
+    EXPECT_FALSE(m.totals("").has_value());
+
+    const auto s = m.series("kA", 3);    // dense: [h-2, h-1, h]
+    EXPECT_EQ(s.size(), std::size_t{3});
+    EXPECT_EQ(s[0].prompt_tokens, std::uint64_t{150});
+    EXPECT_EQ(s[0].errors, std::uint64_t{1});
+    EXPECT_EQ(s[1].requests, std::uint64_t{0});
+    EXPECT_EQ(s[2].prompt_tokens, std::uint64_t{7});
+    EXPECT_EQ(m.series("kA", 100000).size(),
+              static_cast<std::size_t>(srv::KeyUsageMetrics::kRetentionHours));
+}
+
+TEST(key_usage_expires_after_retention_and_persists) {
+    const auto path = (std::filesystem::temp_directory_path() /
+                       ("mm_usage_" + std::to_string(::getpid()) + ".json")).string();
+    std::filesystem::remove(path);
+    std::int64_t now = 1796670000;
+    {
+        srv::KeyUsageMetrics m{path, [&now] { return now; }};
+        m.recordSuccess("kA", 10, 5, 0);
+    }   // destructor flushes
+    {
+        srv::KeyUsageMetrics m{path, [&now] { return now; }};
+        EXPECT_EQ(m.totals("kA")->prompt_tokens, std::uint64_t{10});
+        EXPECT_EQ(m.series("kA", 1)[0].prompt_tokens, std::uint64_t{10});
+        now += (srv::KeyUsageMetrics::kRetentionHours + 1) * 3600;
+        m.recordSuccess("kA", 1, 1, 0);   // prunes the old bucket
+        const auto s = m.series("kA", srv::KeyUsageMetrics::kRetentionHours);
+        std::uint64_t sum = 0;
+        for (const auto& b : s) sum += b.prompt_tokens;
+        EXPECT_EQ(sum, std::uint64_t{1});
+        EXPECT_EQ(m.totals("kA")->prompt_tokens, std::uint64_t{11});   // lifetime keeps it
+    }
+    std::filesystem::remove(path);
+}
+
+TEST(usage_route_and_list_summary) {
+    Fixture f;
+    auto c = f.create({{"name", "svc"}});
+    const std::string id = c.body["key"]["id"].get<std::string>();
+    EXPECT_TRUE(f.handler.list().body["keys"][1]["usage"].is_null());   // never used yet
+
+    f.usage.touch(id);
+    f.usage.recordSuccess(id, 40, 2, 0.25);
+    auto l = f.handler.list();
+    EXPECT_EQ(l.body["keys"][1]["usage"]["prompt_tokens"].get<std::uint64_t>(), std::uint64_t{40});
+    EXPECT_EQ(l.body["keys"][1]["last_used_at"].get<std::string>(), std::string{"2026-12-07T19:00:00Z"});
+
+    auto u = f.handler.usage(id, "24");
+    EXPECT_EQ(u.status, 200);
+    EXPECT_EQ(u.body["buckets"].size(), std::size_t{24});
+    EXPECT_EQ(u.body["buckets"][23]["hour"].get<std::string>(), std::string{"2026-12-07T19:00:00Z"});
+    EXPECT_EQ(u.body["buckets"][23]["prompt_tokens"].get<std::uint64_t>(), std::uint64_t{40});
+    EXPECT_EQ(u.body["total"]["completion_tokens"].get<std::uint64_t>(), std::uint64_t{2});
+    EXPECT_EQ(f.handler.usage(id, "").body["buckets"].size(), std::size_t{168});
+    EXPECT_EQ(f.handler.usage(id, "abc").status, 400);
+    EXPECT_EQ(f.handler.usage(id, "0").status, 400);
+    EXPECT_EQ(f.handler.usage("knotthere", "24").status, 404);
 }
 
 int main() { return mm::test::run(); }

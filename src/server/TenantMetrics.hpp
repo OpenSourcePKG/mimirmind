@@ -18,6 +18,8 @@ class ContinuousBatcher;
 
 namespace mimirmind::server {
 
+class KeyUsageMetrics;
+
 /**
  * Per-tenant (per-API-key) usage accounting for admin evaluation.
  *
@@ -57,19 +59,26 @@ public:
     /// A completed (200) request: add its prompt/completion token counts,
     /// energy (J), and prefill/decode wall-time (ms) to the tenant's totals.
     /// `model` labels the server-level Prometheus families (8.20); empty is OK.
+    /// `keyId` (8.34.4) additionally books the outcome on the per-key usage
+    /// rows when a KeyUsageMetrics is attached; empty = no per-key booking.
     void recordSuccess(const std::string& tenant,
                        std::uint64_t promptTokens, std::uint64_t completionTokens,
                        double energyJoules, double prefillMs, double decodeMs,
-                       const std::string& model = {});
+                       const std::string& model = {},
+                       const std::string& keyId = {});
 
     /// A request shed by the per-tenant admission quota (429).
-    void recordQuotaRejected(const std::string& tenant);
+    void recordQuotaRejected(const std::string& tenant, const std::string& keyId = {});
 
     /// A request shed by the whole-server overload / thermal guard (503).
-    void recordOverloadRejected(const std::string& tenant);
+    void recordOverloadRejected(const std::string& tenant, const std::string& keyId = {});
 
     /// A request that failed with a server error (500).
-    void recordError(const std::string& tenant);
+    void recordError(const std::string& tenant, const std::string& keyId = {});
+
+    /// Forward every outcome with a key id to per-key accounting (8.34.4).
+    /// Set once at server construction, before any request.
+    void attachKeyUsage(KeyUsageMetrics* keyUsage) { _keyUsage = keyUsage; }
 
     // ---- Reading (admin routes) ----------------------------------------
 
@@ -109,6 +118,7 @@ private:
     mutable std::mutex                            _mtx;
     std::unordered_map<std::string, TenantStat>   _byTenant;
     std::string                                   _persistPath;
+    KeyUsageMetrics*                              _keyUsage{nullptr};
 
     // Background flush thread + its wake/stop signalling. Only started when
     // `_persistPath` is non-empty. `_dirty` gates redundant writes.

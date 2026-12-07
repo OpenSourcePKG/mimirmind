@@ -19,6 +19,7 @@ namespace mimirmind::server {
 
 class AdminAuditLog;
 class InflightKeyRegistry;
+class KeyUsageMetrics;
 
 /// Status + JSON body of one admin API answer (transport-agnostic, so the
 /// handler is unit-testable without an HTTP server).
@@ -35,6 +36,7 @@ struct AdminResponse {
  *   POST   /v1/admin/keys          → 201 {key, secret}   (secret shown once)
  *   PATCH  /v1/admin/keys/{id}     → 200 {key, aborted_requests}
  *   DELETE /v1/admin/keys/{id}     → 200 {id, deleted:true}
+ *   GET    /v1/admin/keys/{id}/usage?hours=N → 200 {key_id, total, buckets}
  *
  * JSON is snake_case like the rest of the engine API; timestamps are
  * ISO-8601 UTC strings or null. Secrets and hashes are never returned.
@@ -46,13 +48,17 @@ class AdminKeyHandler {
 public:
     AdminKeyHandler(std::shared_ptr<core::security::ApiKeyStore> store,
                     InflightKeyRegistry&                         inflight,
-                    AdminAuditLog&                               audit);
+                    AdminAuditLog&                               audit,
+                    const KeyUsageMetrics&                       usage);
 
     [[nodiscard]] AdminResponse list() const;
     [[nodiscard]] AdminResponse create(std::string_view body, std::string_view actor);
     [[nodiscard]] AdminResponse update(std::string_view id, std::string_view body,
                                        std::string_view actor);
     [[nodiscard]] AdminResponse remove(std::string_view id, std::string_view actor);
+    /// Per-key token usage: totals + dense hourly series (8.34.4).
+    /// `hours` empty → 168 (7 days); clamped to the 30-day retention.
+    [[nodiscard]] AdminResponse usage(std::string_view id, std::string_view hours) const;
 
     /// Public JSON shape of one key (no secret, no hash).
     [[nodiscard]] nlohmann::json keyJson(const core::security::ApiKey& key) const;
@@ -65,6 +71,7 @@ private:
     std::shared_ptr<core::security::ApiKeyStore> _store;
     InflightKeyRegistry&                         _inflight;
     AdminAuditLog&                               _audit;
+    const KeyUsageMetrics&                       _usage;
 };
 
 } // namespace mimirmind::server

@@ -7,6 +7,9 @@
 #include "server/AdminAuditLog.hpp"
 #include "server/InflightKeyRegistry.hpp"
 #include "server/IsoTime.hpp"
+#include "server/KeyUsageMetrics.hpp"
+
+#include <charconv>
 
 #include <optional>
 
@@ -58,8 +61,9 @@ std::optional<json> parseObject(std::string_view body) {
 
 AdminKeyHandler::AdminKeyHandler(std::shared_ptr<sec::ApiKeyStore> store,
                                  InflightKeyRegistry&              inflight,
-                                 AdminAuditLog&                    audit)
-    : _store{std::move(store)}, _inflight{inflight}, _audit{audit} {}
+                                 AdminAuditLog&                    audit,
+                                 const KeyUsageMetrics&            usage)
+    : _store{std::move(store)}, _inflight{inflight}, _audit{audit}, _usage{usage} {}
 
 AdminResponse AdminKeyHandler::error(int status, std::string_view type,
                                      std::string_view message, std::string_view param) {
@@ -72,7 +76,7 @@ AdminResponse AdminKeyHandler::error(int status, std::string_view type,
 }
 
 json AdminKeyHandler::keyJson(const sec::ApiKey& k) const {
-    return json{
+    json j = json{
         {"id",                k.id},
         {"name",              k.name},
         {"tenant_id",         k.tenantId},
@@ -84,7 +88,20 @@ json AdminKeyHandler::keyJson(const sec::ApiKey& k) const {
         {"revoked_at",        timeOrNull(k.revokedAt)},
         {"expires_at",        timeOrNull(k.expiresAt)},
         {"inflight_requests", _inflight.inflightForKey(k.id)},
+        {"last_used_at",      nullptr},
+        {"usage",             nullptr},
     };
+    if (const auto t = _usage.totals(k.id)) {
+        j["last_used_at"] = timeOrNull(t->last_used_at);
+        j["usage"]        = json{
+            {"requests",          t->requests},
+            {"prompt_tokens",     t->prompt_tokens},
+            {"completion_tokens", t->completion_tokens},
+            {"errors",            t->errors},
+            {"rejected",          t->rejected},
+        };
+    }
+    return j;
 }
 
 AdminResponse AdminKeyHandler::list() const {
@@ -207,6 +224,45 @@ AdminResponse AdminKeyHandler::remove(std::string_view id, std::string_view acto
     }
     _audit.record(actor, "key.delete", id);
     return {200, json{{"id", std::string{id}}, {"deleted", true}}};
+}
+
+AdminResponse AdminKeyHandler::usage(std::string_view id, std::string_view hours) const {
+    const auto key = _store->find(id);
+    if (!key) return error(404, "not_found_error", sec::toString(sec::KeyStoreError::NotFound));
+
+    std::int64_t h = 168;
+    if (!hours.empty()) {
+        const auto [ptr, ec] = std::from_chars(hours.data(), hours.data() + hours.size(), h);
+        if (ec != std::errc{} || ptr != hours.data() + hours.size() || h < 1) {
+            return error(400, "invalid_request_error", "hours must be a positive integer", "hours");
+        }
+    }
+
+    const KeyUsageMetrics::Totals t = _usage.totals(key->id).value_or(KeyUsageMetrics::Totals{});
+    json buckets = json::array();
+    for (const KeyUsageMetrics::Bucket& b : _usage.series(key->id, h)) {
+        buckets.push_back(json{
+            {"hour",              IsoTime::format(b.hour * 3600)},
+            {"requests",          b.requests},
+            {"prompt_tokens",     b.prompt_tokens},
+            {"completion_tokens", b.completion_tokens},
+            {"errors",            b.errors},
+        });
+    }
+    return {200, json{
+        {"key_id", key->id},
+        {"hours",  buckets.size()},
+        {"total",  json{
+            {"requests",          t.requests},
+            {"prompt_tokens",     t.prompt_tokens},
+            {"completion_tokens", t.completion_tokens},
+            {"errors",            t.errors},
+            {"rejected",          t.rejected},
+            {"energy_joules",     t.energy_joules},
+            {"last_used_at",      timeOrNull(t.last_used_at)},
+        }},
+        {"buckets", std::move(buckets)},
+    }};
 }
 
 } // namespace mimirmind::server
