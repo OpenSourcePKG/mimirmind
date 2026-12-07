@@ -40,15 +40,18 @@ const char* outcomeName(SessionTracker::Outcome o) {
 // ---- RequestScope ---------------------------------------------------------------
 
 SessionTracker::RequestScope::RequestScope(SessionTracker* tracker, std::string keyId,
-                                           std::string requestId)
-    : _tracker{tracker}, _keyId{std::move(keyId)}, _requestId{std::move(requestId)} {}
+                                           std::string requestId, std::string model)
+    : _tracker{tracker},
+      _keyId{std::move(keyId)},
+      _requestId{std::move(requestId)},
+      _model{std::move(model)} {}
 
 SessionTracker::RequestScope::~RequestScope() {
-    if (_tracker == nullptr || _keyId.empty()) return;
+    if (_tracker == nullptr) return;
     const double durationMs = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - _start)
                                   .count();
-    _tracker->finishRequest(_keyId, _requestId, _outcome, durationMs, _ttftMs, _promptTokens,
+    _tracker->finishRequest(_keyId, _requestId, _model, _outcome, durationMs, _ttftMs, _promptTokens,
                             _completionTokens, _finishReason);
 }
 
@@ -124,10 +127,16 @@ void SessionTracker::activity(const std::string& keyId, const std::string& keyNa
 std::unique_ptr<SessionTracker::RequestScope>
 SessionTracker::beginRequest(const std::string& keyId, const std::string& requestId,
                              const std::string& model, bool stream) {
-    if (keyId.empty()) return std::make_unique<RequestScope>(nullptr, std::string{}, requestId);
     const std::int64_t t = now();
     {
         std::lock_guard lk{_mtx};
+        ModelActivity& m = _models[model];
+        m.running += 1;
+        m.requestsSinceBoot += 1;
+        if (keyId.empty()) {
+            // Auth off: no session, but the per-model counters still count.
+            return std::make_unique<RequestScope>(this, std::string{}, requestId, model);
+        }
         sweepLocked(t);
         Session& s = openLocked(keyId, t);
         s.requests += 1;
@@ -144,15 +153,19 @@ SessionTracker::beginRequest(const std::string& keyId, const std::string& reques
         s.records.push_back(RequestRecord{
             .requestId = requestId, .model = model, .stream = stream, .startedAt = t});
     }
-    return std::make_unique<RequestScope>(this, keyId, requestId);
+    return std::make_unique<RequestScope>(this, keyId, requestId, model);
 }
 
 void SessionTracker::finishRequest(const std::string& keyId, const std::string& requestId,
-                                   Outcome outcome, double durationMs, double ttftMs,
+                                   const std::string& model, Outcome outcome, double durationMs, double ttftMs,
                                    std::uint64_t promptTokens, std::uint64_t completionTokens,
                                    const std::string& finishReason) {
     const std::int64_t t = now();
     std::lock_guard lk{_mtx};
+    if (const auto m = _models.find(model); m != _models.end() && m->second.running > 0) {
+        m->second.running -= 1;
+    }
+    if (keyId.empty()) return;
     const auto it = _open.find(keyId);
     if (it == _open.end()) return;   // closed meanwhile (shutdown)
     Session& s       = it->second;
@@ -172,6 +185,12 @@ void SessionTracker::finishRequest(const std::string& keyId, const std::string& 
         r->finishReason     = finishReason;
         break;
     }
+}
+
+std::unordered_map<std::string, SessionTracker::ModelActivity>
+SessionTracker::modelActivity() const {
+    std::lock_guard lk{_mtx};
+    return _models;
 }
 
 void SessionTracker::sweep() {

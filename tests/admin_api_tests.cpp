@@ -17,6 +17,7 @@
 #include "server/SessionTracker.hpp"
 #include "server/HostProbe.hpp"
 #include "server/AdminLoginSessions.hpp"
+#include "server/AdminModelsView.hpp"
 #include "server/SystemTimeseries.hpp"
 #include "server/RequestAbort.hpp"
 
@@ -551,6 +552,61 @@ TEST(cookie_value_parsing) {
     EXPECT_EQ(L::cookieValue("mimir_admin=xyz", "mimir_admin"), std::string{"xyz"});
     EXPECT_EQ(L::cookieValue("xmimir_admin=1; mimir_adminx=2", "mimir_admin"), std::string{});
     EXPECT_EQ(L::cookieValue("", "mimir_admin"), std::string{});
+}
+
+TEST(session_tracker_counts_requests_per_model) {
+    srv::SessionTracker t;
+    {
+        auto a = t.beginRequest("kA", "r1", "qwen", false);
+        auto b = t.beginRequest("", "r2", "qwen", true);    // auth off still counts
+        auto c = t.beginRequest("kB", "r3", "kolibri1", false);
+        const auto m = t.modelActivity();
+        EXPECT_EQ(m.at("qwen").running, std::size_t{2});
+        EXPECT_EQ(m.at("kolibri1").running, std::size_t{1});
+    }
+    const auto m = t.modelActivity();
+    EXPECT_EQ(m.at("qwen").running, std::size_t{0});
+    EXPECT_EQ(m.at("qwen").requestsSinceBoot, std::uint64_t{2});
+    EXPECT_EQ(m.at("kolibri1").requestsSinceBoot, std::uint64_t{1});
+}
+
+TEST(admin_models_view_joins_served_memory_activity) {
+    srv::AdminModelsView::Inputs in;
+    in.served = {
+        {"kolibri1", "Kolibri", "chat", 32768},
+        {"qwen3.6", "", "chat", 0},          // pool mode, not materialized
+        {"embed", "bge-m3", "embed", 0},
+        {"whisper", "Whisper", "transcribe", 0},
+    };
+    srv::ResidentModelMemory k;
+    k.id = "kolibri1"; k.weightBytes = 40; k.servingActive = true; k.kvResidentBytes = 7;
+    srv::ResidentModelMemory e;
+    e.id = "embed"; e.weightBytes = 2; e.role = "embedding"; e.inGenerativePool = false;
+    in.resident  = {k, e};
+    in.activity  = {{"kolibri1", {3, 120}}};
+    in.defaultId = "kolibri1";
+    in.poolMode  = true;
+    in.startedAt = 1796670000;
+
+    const auto j = srv::AdminModelsView::build(in);
+    EXPECT_EQ(j["loaded_count"].get<int>(), 3);
+    EXPECT_EQ(j["weights_bytes"].get<int>(), 42);
+    EXPECT_EQ(j["started_at"].get<std::string>(), std::string{"2026-12-07T19:00:00Z"});
+    const auto& m = j["models"];
+    EXPECT_TRUE(m[0]["default"].get<bool>());
+    EXPECT_TRUE(m[0]["loaded"].get<bool>());
+    EXPECT_EQ(m[0]["context_tokens"].get<int>(), 32768);
+    EXPECT_EQ(m[0]["kv_resident_bytes"].get<int>(), 7);
+    EXPECT_EQ(m[0]["running_requests"].get<int>(), 3);
+    EXPECT_EQ(m[0]["requests_since_boot"].get<int>(), 120);
+    EXPECT_FALSE(m[1]["loaded"].get<bool>());
+    EXPECT_EQ(m[1]["title"].get<std::string>(), std::string{"qwen3.6"});
+    EXPECT_TRUE(m[1]["weights_bytes"].is_null());
+    EXPECT_TRUE(m[2]["loaded"].get<bool>());
+    EXPECT_TRUE(m[2]["kv_resident_bytes"].is_null());
+    EXPECT_FALSE(m[2]["default"].get<bool>());
+    EXPECT_TRUE(m[3]["loaded"].get<bool>());          // transcribe: resident from boot
+    EXPECT_TRUE(m[3]["weights_bytes"].is_null());
 }
 
 int main() { return mm::test::run(); }

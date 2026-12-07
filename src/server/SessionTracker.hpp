@@ -54,10 +54,12 @@ public:
 
     /// Records one chat request for its whole lifetime. The outcome defaults
     /// to Failed and is set by the handler at the matching exit; the
-    /// destructor books it on the session. Inert when the key id was empty.
+    /// destructor books it on the session (and the per-model counters; with
+    /// an empty key id only the per-model counters).
     class RequestScope {
     public:
-        RequestScope(SessionTracker* tracker, std::string keyId, std::string requestId);
+        RequestScope(SessionTracker* tracker, std::string keyId, std::string requestId,
+                     std::string model = {});
         ~RequestScope();
 
         RequestScope(const RequestScope&)            = delete;
@@ -72,6 +74,7 @@ public:
         SessionTracker*                       _tracker;
         std::string                           _keyId;
         std::string                           _requestId;
+        std::string                           _model;
         std::chrono::steady_clock::time_point _start{std::chrono::steady_clock::now()};
         Outcome                               _outcome{Outcome::Failed};
         std::uint64_t                         _promptTokens{0};
@@ -119,6 +122,14 @@ public:
     /// Close idle sessions now (also done lazily by every other call).
     void sweep();
 
+    /// Chat requests per model (8.34.10): running now + started since boot.
+    /// Counts every request, also with auth off (empty key id).
+    struct ModelActivity {
+        std::size_t   running{0};
+        std::uint64_t requestsSinceBoot{0};
+    };
+    [[nodiscard]] std::unordered_map<std::string, ModelActivity> modelActivity() const;
+
 private:
     struct RequestRecord {
         std::string   requestId;
@@ -153,7 +164,8 @@ private:
     };
 
     friend class RequestScope;
-    void finishRequest(const std::string& keyId, const std::string& requestId, Outcome outcome,
+    void finishRequest(const std::string& keyId, const std::string& requestId,
+                       const std::string& model, Outcome outcome,
                        double durationMs, double ttftMs, std::uint64_t promptTokens,
                        std::uint64_t completionTokens, const std::string& finishReason);
 
@@ -174,6 +186,7 @@ private:
     mutable std::mutex                       _mtx;
     std::unordered_map<std::string, Session> _open;      ///< by key id
     std::deque<Session>                      _history;   ///< newest at front
+    std::unordered_map<std::string, ModelActivity> _models;   ///< by model id
     std::uint32_t                            _seq{0};
 };
 

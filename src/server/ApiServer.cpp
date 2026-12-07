@@ -12,6 +12,7 @@
 #include "server/SystemSampleSource.hpp"
 #include "server/SystemTimeseries.hpp"
 #include "server/AdminLoginSessions.hpp"
+#include "server/AdminModelsView.hpp"
 #include "server/IsoTime.hpp"
 
 #include "server/ApiHelpers.hpp"
@@ -45,6 +46,7 @@
 
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <optional>
 #include <exception>
 #include <memory>
@@ -148,6 +150,9 @@ struct ApiServer::Impl {
     SystemTimeseries                      timeseries;
     // 8.34.5 — admin UI cookie sessions (in memory; restart logs out).
     AdminLoginSessions                    loginSessions;
+    // 8.34.10 — process start (models load before the server listens).
+    std::int64_t                          startedAt{std::chrono::duration_cast<std::chrono::seconds>(
+                                              std::chrono::system_clock::now().time_since_epoch()).count()};
 
     // Populates /v1/system/info (static) and /v1/system/status (dynamic).
     // Owns the RAPL power baseline snapshot captured at construction.
@@ -221,19 +226,7 @@ struct ApiServer::Impl {
         // (embedding/rerank) per-model alongside chat. Wired here (not at
         // statusBuilder construction) because the handlers are constructed
         // after statusBuilder in the member list.
-        statusBuilder.setAuxModelMemoryProvider([this] {
-            std::vector<ResidentModelMemory> v;
-            for (auto& m : rerankHandler.residentModelsMemory()) {
-                v.push_back(std::move(m));
-            }
-            for (auto& m : embeddingsHandler.residentModelsMemory()) {
-                v.push_back(std::move(m));
-            }
-            for (auto& m : decideHandler.residentModelsMemory()) {
-                v.push_back(std::move(m));
-            }
-            return v;
-        });
+        statusBuilder.setAuxModelMemoryProvider([this] { return auxModelMemory(); });
         makeServer();
         installRoutes();
     }
@@ -648,6 +641,11 @@ struct ApiServer::Impl {
                    });
         // 8.34.7 — system load history: ?window=<seconds 60..86400, default
         // 900>&max_points=<1..2000, default 300> (buckets are averaged).
+        server->Get("/v1/admin/models",
+                   [this](const httplib::Request&, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       handleAdminModels(res);
+                   });
         server->Get("/v1/admin/system/timeseries",
                    [this](const httplib::Request& req, httplib::Response& res) {
                        if (!requireAdmin(res)) return;
@@ -872,91 +870,71 @@ struct ApiServer::Impl {
         });
     }
 
+    /// Every model this engine serves, across all tasks (the set /v1/models
+    /// lists and /v1/admin/models joins with memory + activity).
+    [[nodiscard]] std::vector<AdminModelsView::ServedModel> servedModels() const {
+        std::vector<AdminModelsView::ServedModel> out;
+        for (const auto& m : dispatcher.listModels()) {
+            out.push_back({m.id, m.title.empty() ? m.id : m.title, "chat", m.nCtx});
+        }
+        auto add = [&out](const auto& list, const char* task) {
+            for (const auto& m : list) out.push_back({m.id, m.title, task, 0});
+        };
+        add(rerankHandler.listModels(), "rerank");
+        add(embeddingsHandler.listModels(), "embed");
+        add(decideHandler.listModels(), "decide");
+        add(systemOneHandler.listModels(), "systemone");
+        add(transcriptionsHandler.listModels(), "transcribe");
+        add(speechHandler.listModels(), "speak");
+        return out;
+    }
+
+    /// Memory snapshot of the encoder-style engines outside the chat pool.
+    [[nodiscard]] std::vector<ResidentModelMemory> auxModelMemory() {
+        std::vector<ResidentModelMemory> v;
+        for (auto& m : rerankHandler.residentModelsMemory()) v.push_back(std::move(m));
+        for (auto& m : embeddingsHandler.residentModelsMemory()) v.push_back(std::move(m));
+        for (auto& m : decideHandler.residentModelsMemory()) v.push_back(std::move(m));
+        return v;
+    }
+
     void handleModels(const httplib::Request&, httplib::Response& res) {
         json data = json::array();
-        for (const auto& m : dispatcher.listModels()) {
+        for (const auto& m : servedModels()) {
             json entry{
                 {"id",       m.id},
-                {"title",    m.title.empty() ? m.id : m.title},
+                {"title",    m.title},
                 {"object",   "model"},
                 {"created",  0},
                 {"owned_by", "mimirmind"},
             };
-            // Additive OpenAI-style parity with llama.cpp's /v1/models: expose
-            // the hard context limit so clients (e.g. the Loki/Bifröst proxy)
-            // can read it as `meta.n_ctx`. Only fields mimirmind actually knows
-            // are emitted — n_ctx from the engine's resolved maxContextTokens();
-            // n_ctx_train/n_params/etc. are intentionally omitted rather than
-            // faked. 0 = unknown (pool-mode model not currently materialized).
-            if (m.nCtx > 0) {
-                entry["meta"] = json{{"n_ctx", m.nCtx}};
+            if (m.task == "chat") {
+                // Additive OpenAI-style parity with llama.cpp's /v1/models: the
+                // hard context limit as `meta.n_ctx` (only when known).
+                if (m.contextTokens > 0) entry["meta"] = json{{"n_ctx", m.contextTokens}};
+            } else {
+                entry["task"] = m.task;
             }
             data.push_back(std::move(entry));
-        }
-        for (const auto& m : rerankHandler.listModels()) {
-            data.push_back(json{
-                {"id",       m.id},
-                {"title",    m.title},
-                {"object",   "model"},
-                {"created",  0},
-                {"owned_by", "mimirmind"},
-                {"task",     "rerank"},
-            });
-        }
-        for (const auto& m : embeddingsHandler.listModels()) {
-            data.push_back(json{
-                {"id",       m.id},
-                {"title",    m.title},
-                {"object",   "model"},
-                {"created",  0},
-                {"owned_by", "mimirmind"},
-                {"task",     "embed"},
-            });
-        }
-        for (const auto& m : decideHandler.listModels()) {
-            data.push_back(json{
-                {"id",       m.id},
-                {"title",    m.title},
-                {"object",   "model"},
-                {"created",  0},
-                {"owned_by", "mimirmind"},
-                {"task",     "decide"},
-            });
-        }
-        for (const auto& m : systemOneHandler.listModels()) {
-            data.push_back(json{
-                {"id",       m.id},
-                {"title",    m.title},
-                {"object",   "model"},
-                {"created",  0},
-                {"owned_by", "mimirmind"},
-                {"task",     "systemone"},
-            });
-        }
-        for (const auto& m : transcriptionsHandler.listModels()) {
-            data.push_back(json{
-                {"id",       m.id},
-                {"title",    m.title},
-                {"object",   "model"},
-                {"created",  0},
-                {"owned_by", "mimirmind"},
-                {"task",     "transcribe"},
-            });
-        }
-        for (const auto& m : speechHandler.listModels()) {
-            data.push_back(json{
-                {"id",       m.id},
-                {"title",    m.title},
-                {"object",   "model"},
-                {"created",  0},
-                {"owned_by", "mimirmind"},
-                {"task",     "speak"},
-            });
         }
         sendJson(res, 200, {
             {"object", "list"},
             {"data",   std::move(data)},
         });
+    }
+
+    // 8.34.10 — admin view of served + loaded models.
+    void handleAdminModels(httplib::Response& res) {
+        AdminModelsView::Inputs in;
+        in.served    = servedModels();
+        in.resident  = dispatcher.residentModelsMemory();
+        for (auto& m : auxModelMemory()) in.resident.push_back(std::move(m));
+        in.activity  = sessions.modelActivity();
+        in.defaultId = dispatcher.defaultId();
+        in.poolMode  = dispatcher.isPoolMode();
+        in.startedAt = startedAt;
+        res.set_header("Cache-Control", "no-store");
+        sendJson(res, 200, AdminModelsView::build(in));
     }
 
     void run() {
