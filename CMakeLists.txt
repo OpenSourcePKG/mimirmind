@@ -1902,6 +1902,7 @@ add_library(mimirmind_hugin OBJECT
     src/hugin/HostDequant.cpp
     src/hugin/LogitMath.cpp
     src/hugin/McpServer.cpp
+    src/hugin/McpSocketDaemon.cpp
     src/hugin/ModelView.cpp
     src/hugin/RuneStaging.cpp
     src/hugin/SeparationMath.cpp

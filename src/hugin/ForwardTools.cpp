@@ -158,6 +158,11 @@ json expertUsage(const Engine& e, std::span<const std::int32_t> ids, const Engin
 }
 } // namespace
 
+void ForwardTools::releaseEngines() noexcept {
+    _variant.reset();
+    _base.reset();
+}
+
 void ForwardTools::dropVariant() noexcept {
     _variant.reset();
 }

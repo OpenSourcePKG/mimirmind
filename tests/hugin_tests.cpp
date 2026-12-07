@@ -18,6 +18,7 @@
 #include "hugin/InspectTools.hpp"
 #include "hugin/LogitMath.hpp"
 #include "hugin/McpServer.hpp"
+#include "hugin/McpSocketDaemon.hpp"
 #include "hugin/SeparationMath.hpp"
 #include "hugin/TreeParzenEstimator.hpp"
 #include "compute/IRuneSteerOps.hpp"
@@ -35,6 +36,12 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <vector>
 
 #include <unistd.h>
@@ -881,6 +888,66 @@ TEST(host_dequant_engine_formats_match_nvfp4_reference) {
     }
     hg::HostDequant::toF32(mimirmind::core::gguf::GgmlType::FP8_E4M3, fp8.data(), 64, fgot.data());
     for (std::size_t i = 0; i < 64; ++i) EXPECT_TRUE(fgot[i] == fref[i]);
+}
+
+
+TEST(daemon_socket_serves_jsonrpc_and_status_tools) {
+    hg::McpServer    server{"hugin", "test"};
+    hg::ForwardTools fwd{[] { return hg::ForwardTools::Target{}; }};
+    fwd.registerOn(server);
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("hugin_d_" + std::to_string(::getpid()) + ".sock")).string();
+    hg::McpSocketDaemon daemon{server, fwd, {.socketPath = path, .idleReleaseSeconds = 1}};
+    std::atomic<bool> stop{false};
+    std::thread t([&] { daemon.run([&] { return stop.load(); }); });
+
+    int fd = -1;
+    for (int i = 0; i < 100 && fd < 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const int c = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
+        if (::connect(c, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0) {
+            fd = c;
+        } else {
+            ::close(c);
+        }
+    }
+    EXPECT_TRUE(fd >= 0);
+    struct stat st{};
+    EXPECT_EQ(::stat(path.c_str(), &st), 0);
+    EXPECT_EQ(static_cast<int>(st.st_mode & 0777), 0600);
+
+    // Two requests in one write, one tool error: one response line each, in order.
+    const std::string req =
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"engine_status"}})" "\n"
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"trace","arguments":{"text":"hi"}}})" "\n"
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"release_engines"}})" "\n";
+    EXPECT_EQ(::send(fd, req.data(), req.size(), 0), static_cast<ssize_t>(req.size()));
+    std::string got;
+    char        buf[4096];
+    while (std::count(got.begin(), got.end(), '\n') < 3) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        got.append(buf, static_cast<std::size_t>(n));
+    }
+    std::istringstream lines(got);
+    std::string l1, l2, l3;
+    std::getline(lines, l1); std::getline(lines, l2); std::getline(lines, l3);
+    const json r1 = json::parse(l1), r2 = json::parse(l2), r3 = json::parse(l3);
+    EXPECT_EQ(r1["id"].get<int>(), 1);
+    EXPECT_TRUE(!r1["result"]["structuredContent"]["resident"].get<bool>());
+    EXPECT_EQ(r1["result"]["structuredContent"]["idle_release_seconds"].get<int>(), 1);
+    EXPECT_EQ(r2["id"].get<int>(), 2);
+    EXPECT_TRUE(r2["result"]["isError"].get<bool>());   // no model: tool error, daemon keeps serving
+    EXPECT_EQ(r3["id"].get<int>(), 3);
+    EXPECT_TRUE(!r3["result"]["structuredContent"]["released"].get<bool>());
+    ::close(fd);
+
+    stop = true;
+    t.join();
+    EXPECT_TRUE(!std::filesystem::exists(path));   // socket file removed on stop
 }
 
 int main() {

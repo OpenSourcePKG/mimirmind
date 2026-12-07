@@ -8,10 +8,12 @@
 #include "hugin/ForwardTools.hpp"
 #include "hugin/InspectTools.hpp"
 #include "hugin/McpServer.hpp"
+#include "hugin/McpSocketDaemon.hpp"
 #include "hugin/RuneStaging.hpp"
 #include "hugin/SurgeryTools.hpp"
 #include "hugin/TrainTools.hpp"
 
+#include <csignal>
 #include <cstdio>
 #include <exception>
 #include <fstream>
@@ -23,7 +25,11 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.8.0";
+constexpr const char* kVersion = "0.9.0";
+
+volatile std::sig_atomic_t gStop = 0;
+
+void onStopSignal(int) { gStop = 1; }
 
 void usage() {
     std::cerr << "usage: hugin [--model <file.gguf | nvfp4-checkpoint-dir>] [--tokenizer-gguf <file.gguf>]\n"
@@ -33,6 +39,10 @@ void usage() {
                  "             [--attach <socket>]  (run on the live engine's weights: its models[].sharedWeights\n"
                  "                                   socket; read-only, no second copy)\n"
                  "             [--attach-min-free-gib <n>] (refuse to attach below n GiB MemAvailable; default 8)\n"
+                 "             [--listen <socket>]  (daemon: serve the same JSON-RPC on a Unix socket instead of\n"
+                 "                                   stdio; engines load on the first call)\n"
+                 "             [--idle-release-seconds <n>] (daemon: drop the engines after n s without a\n"
+                 "                                   call; default 600, 0 = keep)\n"
                  "  Runs an MCP server on stdin/stdout (newline-delimited JSON-RPC 2.0).\n"
                  "  Register with Claude Code, e.g.:\n"
                  "    claude mcp add hugin -- /path/to/hugin --model /path/to/model.gguf\n";
@@ -47,6 +57,8 @@ int main(int argc, char** argv) {
     bool        singleEngine = false;
     std::string attachSocket;
     double      attachMinFreeGiB = 8.0;
+    std::string listenSocket;
+    long long   idleReleaseSeconds = 600;
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--model" && i + 1 < argc) {
@@ -61,6 +73,10 @@ int main(int argc, char** argv) {
             attachSocket = argv[++i];
         } else if (a == "--attach-min-free-gib" && i + 1 < argc) {
             attachMinFreeGiB = std::stod(argv[++i]);
+        } else if (a == "--listen" && i + 1 < argc) {
+            listenSocket = argv[++i];
+        } else if (a == "--idle-release-seconds" && i + 1 < argc) {
+            idleReleaseSeconds = std::stoll(argv[++i]);
         } else if (a == "--help" || a == "-h") {
             usage();
             return 0;
@@ -102,6 +118,18 @@ int main(int argc, char** argv) {
         surgery.registerOn(server);
         staging.registerOn(server);
         training.registerOn(server);
+        if (!listenSocket.empty()) {
+            std::signal(SIGTERM, onStopSignal);
+            std::signal(SIGINT, onStopSignal);
+            std::signal(SIGPIPE, SIG_IGN);
+            mimirmind::hugin::McpSocketDaemon daemon{
+                server, forwardTools,
+                {.socketPath = listenSocket, .idleReleaseSeconds = idleReleaseSeconds}};
+            std::cerr << "hugin " << kVersion << ": daemon mode"
+                      << (model.empty() ? std::string{} : " (model '" + model + "')") << "\n";
+            daemon.run([] { return gStop != 0; });
+            return 0;
+        }
         std::cerr << "hugin " << kVersion << ": MCP server ready on stdio"
                   << (model.empty() ? std::string{} : " (model '" + model + "')") << "\n";
         server.run(std::cin, proto);

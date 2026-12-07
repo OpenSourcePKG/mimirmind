@@ -78,6 +78,14 @@ public:
     /// Drop the rune variant engine (e.g. after a staged rune file changed).
     void dropVariant() noexcept;
 
+    /// 7.2.7: drop every resident engine (base and variant). The daemon
+    /// calls this after an idle period so an attached Hugin gives its working
+    /// set (~10 GiB beside serving) back; the next tool call reloads lazily.
+    void releaseEngines() noexcept;
+
+    /// True while a base or variant engine is resident.
+    [[nodiscard]] bool resident() const noexcept { return _base != nullptr || _variant != nullptr; }
+
     /// Keep at most ONE engine resident (--single-engine): loading the rune
     /// variant releases the base and vice versa, for models too large to hold
     /// base + variant at once (Kolibri-1 78B on a 128 GB GB10). References
