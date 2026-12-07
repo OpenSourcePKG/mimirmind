@@ -9,6 +9,8 @@
 #include "server/KeyUsageMetrics.hpp"
 #include "server/AdminSessionHandler.hpp"
 #include "server/SessionTracker.hpp"
+#include "server/SystemSampleSource.hpp"
+#include "server/SystemTimeseries.hpp"
 
 #include "server/ApiHelpers.hpp"
 #include "server/ChatCompletionHandler.hpp"
@@ -40,6 +42,8 @@
 #endif
 
 #include <atomic>
+#include <charconv>
+#include <optional>
 #include <exception>
 #include <memory>
 #include <stdexcept>
@@ -137,6 +141,9 @@ struct ApiServer::Impl {
     // 8.34.6 — sessions (keys in active use) + history; before chatHandler.
     SessionTracker                        sessions;
     AdminSessionHandler                   adminSessions;
+    // 8.34.7 — rolling system-load history (5 s samples, 24 h ring). After
+    // requestTracker + cfg, which its sample source reads.
+    SystemTimeseries                      timeseries;
 
     // Populates /v1/system/info (static) and /v1/system/status (dynamic).
     // Owns the RAPL power baseline snapshot captured at construction.
@@ -187,6 +194,8 @@ struct ApiServer::Impl {
           adminKeys{cfg.auth.store, inflightKeys, auditLog, keyUsage},
           sessions{SessionTracker::Options{.historyPath = cfg.auth.sessionHistoryPath}},
           adminSessions{sessions},
+          timeseries{SystemSampleSource{requestTracker, cfg.batcher},
+                     SystemTimeseries::Options{}},
           statusBuilder{engine, dispatcher, requestTracker, cfg.modelId},
           chatHandler{dispatcher, requestTracker, sessions, tenantMetrics, inflightKeys, cfg},
           rerankHandler{std::move(rerankers), cfg},
@@ -474,6 +483,23 @@ struct ApiServer::Impl {
                        sendAdmin(res, adminSessions.get(req.matches[1].str(),
                                                         requestTracker.buildStatusBlock()));
                    });
+        // 8.34.7 — system load history: ?window=<seconds 60..86400, default
+        // 900>&max_points=<1..2000, default 300> (buckets are averaged).
+        server->Get("/v1/admin/system/timeseries",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       const auto window = intParam(req, "window", 900, 60, 86400);
+                       const auto points = intParam(req, "max_points", 300, 1, 2000);
+                       if (!window || !points) {
+                           sendError(res, 400, "invalid_request_error",
+                                     !window ? "window must be 60..86400 seconds"
+                                             : "max_points must be 1..2000");
+                           return;
+                       }
+                       res.set_header("Cache-Control", "no-store");
+                       sendJson(res, 200, timeseries.toJson(*window,
+                                                            static_cast<std::size_t>(*points)));
+                   });
         server->Delete(R"(/v1/admin/keys/([A-Za-z0-9]{1,32}))",
                       [this](const httplib::Request& req, httplib::Response& res) {
                           if (!requireAdmin(res)) return;
@@ -651,6 +677,17 @@ struct ApiServer::Impl {
     // key gets a 403 (distinct from the 401 an invalid key already got).
     // Admin answers carry secrets (POST /v1/admin/keys) or per-key state —
     // never cache them.
+    /// Integer query parameter in [lo, hi]; `def` when absent, nullopt when invalid.
+    static std::optional<std::int64_t> intParam(const httplib::Request& req, const char* name,
+                                                std::int64_t def, std::int64_t lo, std::int64_t hi) {
+        if (!req.has_param(name)) return def;
+        const std::string v = req.get_param_value(name);
+        std::int64_t      n = 0;
+        const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+        if (ec != std::errc{} || ptr != v.data() + v.size() || n < lo || n > hi) return std::nullopt;
+        return n;
+    }
+
     static void sendAdmin(httplib::Response& res, const AdminResponse& r) {
         res.set_header("Cache-Control", "no-store");
         sendJson(res, r.status, r.body);

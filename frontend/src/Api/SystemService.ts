@@ -1,10 +1,7 @@
 import type {ApiClient} from './ApiClient.js';
 import type {SystemTimeseriesResponse} from '../Types/SystemTypes.js';
 
-/**
- * System routes. `status`, `memory` and `tenants` exist on the engine today;
- * `timeseries` is planned (8.34.7).
- */
+/** System routes: live status, memory breakdown, tenants and the load history (8.34.7). */
 export class SystemService {
 
     public constructor(private readonly api: ApiClient) {}

@@ -27,6 +27,7 @@ public:
         std::optional<std::uint32_t> mem_clock_mhz;   // current memory clock (MHz)
         std::optional<std::uint64_t> mem_used_mib;    // used device memory (MiB)
         std::optional<std::uint64_t> mem_total_mib;   // total device memory (MiB)
+        std::optional<std::uint32_t> gpu_util_pct;    // SM busy % over the last sample period
         // Cumulative GPU energy since the driver was last loaded, in millijoules
         // (nvmlDeviceGetTotalEnergyConsumption). Monotonic hardware counter — the
         // GPU analogue of the CPU's RAPL joules; total_joules = /1000, and a

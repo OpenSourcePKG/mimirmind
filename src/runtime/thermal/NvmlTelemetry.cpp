@@ -70,6 +70,10 @@ NvmlTelemetry::Reading NvmlTelemetry::sample() const {
         r.mem_used_mib  = mem.used  / (1024ULL * 1024ULL);
         r.mem_total_mib = mem.total / (1024ULL * 1024ULL);
     }
+    nvmlUtilization_t util{};
+    if (nvmlDeviceGetUtilizationRates(dev, &util) == NVML_SUCCESS) {
+        r.gpu_util_pct = util.gpu;
+    }
     // Cumulative energy counter (millijoules). NOT_SUPPORTED on some GPUs ->
     // leave nullopt so callers fall back to instantaneous power.
     unsigned long long ej = 0;

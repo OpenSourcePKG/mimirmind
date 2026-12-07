@@ -15,6 +15,8 @@
 #include "server/KeyUsageMetrics.hpp"
 #include "server/AdminSessionHandler.hpp"
 #include "server/SessionTracker.hpp"
+#include "server/HostProbe.hpp"
+#include "server/SystemTimeseries.hpp"
 #include "server/RequestAbort.hpp"
 
 #include <nlohmann/json.hpp>
@@ -418,6 +420,70 @@ TEST(session_admin_handler_validates_params) {
         nlohmann::json{{"active", true}, {"requests", {{{"request_id", "r1"}, {"elapsed_ms", 1}}}}});
     EXPECT_TRUE(live.contains("r1"));
     EXPECT_TRUE(srv::AdminSessionHandler::liveById(nlohmann::json{{"active", false}}).empty());
+}
+
+TEST(host_probe_parses_procfs) {
+    const auto cpu = srv::HostProbe::parseStat(
+        "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4\nintr 5\n");
+    EXPECT_TRUE(cpu.has_value());
+    EXPECT_EQ(cpu->total, std::uint64_t{1000});
+    EXPECT_EQ(cpu->busy, std::uint64_t{150});
+    const srv::HostProbe::CpuTimes later{cpu->busy + 30, cpu->total + 100};
+    EXPECT_EQ(static_cast<int>(srv::HostProbe::loadPercent(*cpu, later)), 30);
+    EXPECT_EQ(srv::HostProbe::loadPercent(later, *cpu), 0.0);
+    EXPECT_FALSE(srv::HostProbe::parseStat("intr 1\n").has_value());
+
+    const auto mem = srv::HostProbe::parseMeminfo(
+        "MemTotal:       16000 kB\nMemFree: 1 kB\nMemAvailable:    4000 kB\n");
+    EXPECT_TRUE(mem.has_value());
+    EXPECT_EQ(mem->totalBytes, std::uint64_t{16000 * 1024});
+    EXPECT_EQ(mem->availableBytes, std::uint64_t{4000 * 1024});
+    EXPECT_FALSE(srv::HostProbe::parseMeminfo("MemTotal: 1 kB\n").has_value());
+}
+
+TEST(system_timeseries_rates_ring_and_downsampling) {
+    std::int64_t  nowMs   = 1796670000000;
+    std::uint64_t decode  = 0;
+    std::uint64_t busy    = 0;
+    std::uint64_t total   = 0;
+    srv::SystemTimeseries ts{
+        [&] {
+            srv::SystemTimeseries::Raw r;
+            r.decodeTokensTotal = decode;
+            r.cpu               = srv::HostProbe::CpuTimes{busy, total};
+            r.ram               = srv::HostProbe::MemInfo{1000, 250};
+            r.slotsBusy         = 3;
+            return r;
+        },
+        srv::SystemTimeseries::Options{.interval    = std::chrono::milliseconds{5000},
+                                       .retention   = std::chrono::seconds{60},
+                                       .startThread = false},
+        [&] { return nowMs; }};
+    EXPECT_EQ(ts.capacity(), std::size_t{12});
+
+    ts.sampleNow();                                   // first: no rates yet
+    for (int i = 0; i < 3; ++i) {
+        nowMs += 5000; decode += 100; busy += 50; total += 100;
+        ts.sampleNow();
+    }
+    auto j = ts.toJson(3600, 100);
+    EXPECT_EQ(j["samples"].size(), std::size_t{4});
+    EXPECT_FALSE(j["samples"][0].contains("decode_tok_s"));
+    EXPECT_EQ(j["samples"][1]["decode_tok_s"].get<double>(), 20.0);
+    EXPECT_EQ(j["samples"][1]["cpu_load_pct"].get<double>(), 50.0);
+    EXPECT_EQ(j["samples"][1]["ram_used_bytes"].get<double>(), 750.0);
+    EXPECT_EQ(j["samples"][1]["slots_busy"].get<double>(), 3.0);
+    EXPECT_FALSE(j["samples"][1].contains("gpu_util_pct"));   // no GPU source
+
+    auto d = ts.toJson(3600, 2);                      // 4 samples → 2 buckets
+    EXPECT_EQ(d["samples"].size(), std::size_t{2});
+    EXPECT_EQ(d["interval_ms"].get<int>(), 10000);
+    EXPECT_EQ(d["samples"][1]["decode_tok_s"].get<double>(), 20.0);
+
+    for (int i = 0; i < 20; ++i) { nowMs += 5000; ts.sampleNow(); }   // ring wraps
+    EXPECT_EQ(ts.toJson(3600, 100)["samples"].size(), std::size_t{12});
+    EXPECT_EQ(ts.toJson(10, 100)["samples"].size(), std::size_t{3});   // window filter
+    EXPECT_EQ(ts.toJson(3600, 100)["samples"][11]["decode_tok_s"].get<double>(), 0.0);
 }
 
 int main() { return mm::test::run(); }

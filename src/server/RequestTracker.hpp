@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <cstddef>
 #include <mutex>
 #include <optional>
@@ -54,6 +55,14 @@ public:
     /// request are also mirrored at the top level.
     [[nodiscard]] nlohmann::json buildStatusBlock() const;
 
+    /// Monotonic process-wide token counters (8.34.7 throughput series):
+    /// prompt tokens whose prefill completed, and decoded tokens.
+    struct TokenCounters {
+        std::uint64_t prefillTokens{0};
+        std::uint64_t decodeTokens{0};
+    };
+    [[nodiscard]] TokenCounters tokenCounters() const;
+
     /// RAII helper — erases the request's snapshot on scope exit even if
     /// the generate() call throws. Holds the id so it only clears its own
     /// entry, never a concurrently-running request's.
@@ -101,6 +110,8 @@ private:
 
     mutable std::mutex                                _mutex;
     std::unordered_map<std::string, CurrentRequest>   _requests;
+    std::uint64_t                                     _prefillTokensTotal{0};
+    std::uint64_t                                     _decodeTokensTotal{0};
 };
 
 } // namespace mimirmind::server

@@ -58,7 +58,7 @@ export class SystemTab extends Tab {
             new Sparkline('Host RAM used', Format.bytes).render(series((s) => s.ram_used_bytes)),
             new Sparkline('VRAM used', Format.bytes).render(series((s) => s.vram_used_bytes)),
             new Sparkline('Busy slots', Format.int).render(series((s) => s.slots_busy)),
-            new Sparkline('Queue depth', Format.int).render(series((s) => s.queue_depth)),
+            new Sparkline('GPU clock', (v) => `${v.toFixed(0)} MHz`).render(series((s) => s.gpu_clock_mhz)),
             new Sparkline('Decode tok/s', (v) => v.toFixed(1)).render(series((s) => s.decode_tok_s)),
             new Sparkline('Prefill tok/s', (v) => v.toFixed(0)).render(series((s) => s.prefill_tok_s)));
     }

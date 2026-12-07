@@ -55,6 +55,7 @@ void RequestTracker::markPrefillDone(const std::string& id) {
     std::lock_guard<std::mutex> lk{_mutex};
     auto it = _requests.find(id);
     if (it == _requests.end()) return;
+    if (!it->second.prefill_done) _prefillTokensTotal += it->second.prompt_tokens;
     it->second.prefill_done = true;
 }
 
@@ -62,7 +63,19 @@ void RequestTracker::incrementDecodeTokens(const std::string& id) {
     std::lock_guard<std::mutex> lk{_mutex};
     auto it = _requests.find(id);
     if (it == _requests.end()) return;
+    // Paths without a prefill-done callback: the first decoded token proves
+    // the prefill finished (8.34.7 prefill throughput counter).
+    if (!it->second.prefill_done) {
+        it->second.prefill_done = true;
+        _prefillTokensTotal += it->second.prompt_tokens;
+    }
     ++it->second.decode_tokens_emitted;
+    ++_decodeTokensTotal;
+}
+
+RequestTracker::TokenCounters RequestTracker::tokenCounters() const {
+    std::lock_guard<std::mutex> lk{_mutex};
+    return TokenCounters{_prefillTokensTotal, _decodeTokensTotal};
 }
 
 json RequestTracker::requestJson(const CurrentRequest& r,
