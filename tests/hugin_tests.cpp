@@ -898,7 +898,7 @@ TEST(daemon_socket_serves_jsonrpc_and_status_tools) {
     fwd.registerOn(server);
     const std::string path = (std::filesystem::temp_directory_path() /
                               ("hugin_d_" + std::to_string(::getpid()) + ".sock")).string();
-    auto ring = std::make_shared<mimirmind::core::log::LogRing>(16);
+    auto ring = std::make_shared<mimirmind::core::log::LogRing>(16, 0);
     ring->append("hugin booted", 'e', 1);
     hg::McpSocketDaemon daemon{server, fwd, {.socketPath = path, .idleReleaseSeconds = 1, .logRing = ring}};
     std::atomic<bool> stop{false};

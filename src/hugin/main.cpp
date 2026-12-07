@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
     std::shared_ptr<mimirmind::core::log::LogRing>      logRing;
     std::unique_ptr<mimirmind::core::log::StreamCapture> capture;
     if (!listenSocket.empty()) {
-        logRing = std::make_shared<mimirmind::core::log::LogRing>(5000);
+        logRing = std::make_shared<mimirmind::core::log::LogRing>(1000);
         capture = std::make_unique<mimirmind::core::log::StreamCapture>(STDERR_FILENO, 'e', logRing);
         if (capture->active()) {
             ::dup2(STDERR_FILENO, STDOUT_FILENO);

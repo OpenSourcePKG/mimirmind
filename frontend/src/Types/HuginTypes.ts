@@ -30,4 +30,6 @@ export interface TraceRequest {
     position?: number;
     top_k?: number;
     attention?: boolean;
+    /** Wrap the prompt as a user turn in the model's chat template (thinking off). */
+    chat?: boolean;
 }

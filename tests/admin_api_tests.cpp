@@ -653,6 +653,10 @@ TEST(trace_handler_validates_and_forwards) {
     EXPECT_EQ(lastArgs["top_k"].get<int>(), 3);
     EXPECT_EQ(lastArgs["position"].get<int>(), -1);
     EXPECT_EQ(r.body["prompt"].get<std::string>(), std::string{"The capital of France is"});
+    EXPECT_TRUE(!lastArgs.contains("chat"));
+    EXPECT_EQ(h.trace(R"({"text":"a","chat":"yes"})").status, 400);
+    EXPECT_EQ(h.trace(R"({"text":"Hi","chat":true})").status, 200);
+    EXPECT_TRUE(lastArgs["chat"].get<bool>());
 }
 
 TEST(trace_handler_maps_errors_and_status) {
@@ -763,7 +767,7 @@ TEST(model_architecture_json_block_kinds) {
 
 TEST(log_ring_tail_follow_and_truncation) {
     namespace lg = mimirmind::core::log;
-    lg::LogRing ring{4};
+    lg::LogRing ring{4, 0};   // always recording (live-only behaviour: next test)
     auto p = ring.since(0, 10);
     EXPECT_TRUE(p.lines.empty());
     EXPECT_EQ(p.next, 0u);
@@ -791,7 +795,7 @@ TEST(stream_capture_tees_fd_into_ring) {
     const std::string path = (std::filesystem::temp_directory_path() /
                               ("mm_cap_" + std::to_string(::getpid()) + ".txt")).string();
     const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
-    auto ring = std::make_shared<lg::LogRing>(100);
+    auto ring = std::make_shared<lg::LogRing>(100, 0);
     {
         lg::StreamCapture cap{fd, 'e', ring};
         EXPECT_TRUE(cap.active());
@@ -814,7 +818,7 @@ TEST(stream_capture_tees_fd_into_ring) {
 }
 
 TEST(admin_logs_handler_engine_and_hugin) {
-    auto ring = std::make_shared<mimirmind::core::log::LogRing>(10);
+    auto ring = std::make_shared<mimirmind::core::log::LogRing>(10, 0);
     ring->append("boot", 'o', 1);
     ring->append("[WARN ] x", 'e', 2);
     nlohmann::json lastArgs;
@@ -847,6 +851,31 @@ TEST(admin_logs_handler_engine_and_hugin) {
         -> std::expected<nlohmann::json, HE> { return nlohmann::json::object(); }};
     EXPECT_TRUE(!off.get("engine", "", "").body["enabled"].get<bool>());
     EXPECT_EQ(off.get("hugin", "", "").status, 503);
+}
+
+
+TEST(log_ring_records_only_while_watched) {
+    namespace lg = mimirmind::core::log;
+    std::int64_t now = 1'000'000;
+    lg::LogRing ring{100, 15000, [&] { return now; }};
+    ring.append("nobody watches", 'e', now);
+    EXPECT_EQ(ring.size(), 0u);                 // dropped, nothing kept
+    EXPECT_TRUE(ring.since(0, 10).lines.empty());   // opening the view starts empty
+    EXPECT_TRUE(ring.watched());
+    ring.append("live 1", 'e', now);
+    now += 10'000;
+    ring.append("live 2", 'e', now);
+    auto p = ring.since(0, 10);
+    EXPECT_EQ(p.lines.size(), 2u);
+    now += 16'000;                              // reader gone longer than the window
+    EXPECT_TRUE(!ring.watched());
+    ring.append("dropped", 'e', now);
+    EXPECT_EQ(ring.size(), 0u);                 // buffer freed
+    p = ring.since(p.next, 10);                 // reader back: only new lines
+    ring.append("live 3", 'e', now);
+    p = ring.since(p.next, 10);
+    EXPECT_EQ(p.lines.size(), 1u);
+    EXPECT_EQ(p.lines[0].text, std::string{"live 3"});
 }
 
 int main() { return mm::test::run(); }

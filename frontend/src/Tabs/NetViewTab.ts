@@ -4,6 +4,7 @@ import type {HuginService} from '../Api/HuginService.js';
 import type {ModelService} from '../Api/ModelService.js';
 import {ColorScheme} from '../Ui/ColorScheme.js';
 import {Dom} from '../Ui/Dom.js';
+import type {TraceRequest} from '../Types/HuginTypes.js';
 import {Tab} from '../Ui/Tab.js';
 import {HuginStatusLine} from './Net/HuginStatusLine.js';
 import {MeasurementsTable} from './Net/MeasurementsTable.js';
@@ -27,6 +28,9 @@ export class NetViewTab extends Tab {
     });
     private readonly position: HTMLInputElement = Dom.el('input', {
         type: 'number', placeholder: '-1', title: 'Token to trace (negative counts from the end)', class: 'net-pos'
+    });
+    private readonly chat: HTMLInputElement = Dom.el('input', {
+        type: 'checkbox', title: 'Wrap the prompt as a user turn in the chat template: the model answers instead of continuing the text'
     });
     private readonly traceBtn: HTMLButtonElement;
     private readonly progress: HTMLElement = Dom.el('span', {class: 'muted'});
@@ -74,6 +78,7 @@ export class NetViewTab extends Tab {
             this.statusBox,
             Dom.el('div', {class: 'net-form'}, this.prompt,
                 Dom.el('label', {}, Dom.el('span', {}, 'Token'), this.position),
+                Dom.el('label', {class: 'net-chat'}, this.chat, Dom.el('span', {}, 'As chat')),
                 this.traceBtn, load, file, this.progress),
             tools, this.canvas, this.measures);
         this.measures.replaceChildren(MeasurementsTable.render(null, []));
@@ -131,7 +136,13 @@ export class NetViewTab extends Tab {
         this.progress.textContent = 'Tracing…';
 
         try {
-            const out = await this.hugin.trace(pos === '' ? {text} : {text, position: Number(pos)});
+            const req: TraceRequest = {text, chat: this.chat.checked};
+
+            if (pos !== '') {
+                req.position = Number(pos);
+            }
+
+            const out = await this.hugin.trace(req);
 
             this.showTrace(out);
             this.clearError();

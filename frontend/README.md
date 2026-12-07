@@ -75,14 +75,23 @@ trace runs at a time; a second one gets 409. Without the daemon the tab
 still draws the default chat model's shape and accepts a Hugin `trace`
 JSON file (drop it on the view).
 
+## Net view as chat
+
+"As chat" wraps the prompt as one user turn in the model's chat template
+(thinking off) before the trace, so the trace shows the first token of
+the model's answer instead of a plain continuation of the text. A trace is
+always a single forward pass: it explains one next token.
+
 ## Live logs
 
 The Logs tab follows `GET /v1/admin/logs?source=engine|hugin&after=<seq>`
-once a second. The engine tees its own stdout and stderr through a pipe
-into a ring of `server.admin.logLines` lines (default 5000, `0` turns the
-capture off); the original output is passed on unchanged, so `docker logs`
-shows exactly what it showed before. Lines are held in memory only. The
-Hugin daemon keeps its own ring and answers through its `logs` tool (409
+once a second. The engine tees its own stdout and stderr through a pipe;
+the original output is passed on unchanged, so `docker logs` shows exactly
+what it showed before. The view is live only: lines are kept (at most
+`server.admin.logLines`, default 1000, `0` turns the capture off) only
+while the tab polls; 15 s without a reader frees the buffer and new lines
+are dropped, so the tab starts empty when opened. The Hugin daemon keeps
+its own ring with the same rule and answers through its `logs` tool (409
 while a trace runs). Like traces, the route needs auth enabled and an
 admin key.
 

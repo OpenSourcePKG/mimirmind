@@ -14,8 +14,10 @@ interface Entry {
 
 /**
  * Live logs (8.34.13): the engine's stdout/stderr (exactly what docker logs
- * shows, kept in engine memory) or the Hugin daemon's log, followed once a
- * second. Filter by level and text, pause, follow the end.
+ * shows) or the Hugin daemon's log, followed once a second. Live only: the
+ * engine records while this tab polls and drops everything otherwise, so
+ * the view starts empty when opened. Filter by level and text, pause,
+ * follow the end.
  */
 export class LogsTab extends Tab {
 
@@ -23,7 +25,7 @@ export class LogsTab extends Tab {
     public readonly title = 'Logs';
     protected override readonly pollMs = 1000;
 
-    private static readonly keep = 5000;
+    private static readonly keep = 2000;
 
     private readonly source: HTMLSelectElement = Dom.el('select', {},
         Dom.el('option', {value: 'engine'}, 'Engine'), Dom.el('option', {value: 'hugin'}, 'Hugin'));
@@ -96,6 +98,10 @@ export class LogsTab extends Tab {
         }
 
         const added: Entry[] = [];
+
+        if (this.cursor === 0 && this.entries.length === 0 && res.lines.length === 0) {
+            this.info.textContent = 'Live from now on — the engine keeps no log while nobody watches.';
+        }
 
         if (res.truncated && this.cursor !== 0) {
             added.push({line: null, level: 'plain', text: '… older lines dropped out of the engine buffer'});

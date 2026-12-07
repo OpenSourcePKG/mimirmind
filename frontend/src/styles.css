@@ -173,3 +173,4 @@ label.checkbox { flex-direction: row; align-items: center; gap: 8px; }
 .log-error { color: var(--danger); }
 .log-stdout { opacity: 0.9; }
 .log-marker { color: var(--muted); font-style: italic; }
+.net-form .net-chat { flex-direction: row; align-items: center; gap: 4px; }

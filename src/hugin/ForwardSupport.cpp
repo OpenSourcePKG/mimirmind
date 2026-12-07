@@ -26,7 +26,10 @@ json textProps(json extra) {
                                                         "markup such as <|im_start|> maps to its token id)"}}},
            {"tokens", {{"type", "array"}, {"items", {{"type", "integer"}}},
                        {"description", "token ids; used instead of text when given"}}},
-           {"add_bos", {{"type", "boolean"}, {"description", "prepend BOS when tokenizing text (default true)"}}}};
+           {"add_bos", {{"type", "boolean"}, {"description", "prepend BOS when tokenizing text (default true)"}}},
+           {"chat", {{"type", "boolean"}, {"description", "wrap text as one user turn in the model's chat template "
+                                                          "with the assistant generation prompt (thinking off), so "
+                                                          "the trace shows the model answering as in chat"}}}};
     for (auto it = extra.begin(); it != extra.end(); ++it) {
         p[it.key()] = it.value();
     }
@@ -37,6 +40,16 @@ std::vector<std::int32_t> inputTokens(const Engine& e, const json& a) {
     std::vector<std::int32_t> ids;
     if (a.contains("tokens")) {
         ids = a["tokens"].get<std::vector<std::int32_t>>();
+    } else if (a.contains("text") && a.value("chat", false)) {
+        model::ChatMessage user;
+        user.role    = model::ChatRole::User;
+        user.content = a["text"].get<std::string>();
+        const auto& cfg = e.config();
+        ids = model::ChatTemplate::encode(model::ChatTemplate::detectFromArch(cfg.architecture), e.tokenizer(),
+                                          std::span<const model::ChatMessage>{&user, 1},
+                                          /*addGenerationPrompt=*/true, {}, /*enableThinking=*/false,
+                                          model::ChatTemplate::toolFormatFromArch(cfg.architecture),
+                                          cfg.templateUsesThink, cfg.toolDefsStructuredXml);
     } else if (a.contains("text")) {
         ids = encodeText(e, a["text"].get<std::string>(), a.value("add_bos", true));
     } else {

@@ -76,6 +76,12 @@ AdminResponse AdminTraceHandler::trace(const std::string& body) {
         }
         args["attention"] = in["attention"];
     }
+    if (in.contains("chat")) {
+        if (!in["chat"].is_boolean()) {
+            return AdminKeyHandler::error(400, "invalid_request_error", "chat must be a boolean", "chat");
+        }
+        args["chat"] = in["chat"];
+    }
     if (!_configured) {
         return fromError({HuginClient::ErrorKind::NotConfigured,
                           "Hugin is not configured (server.admin.hugin.socket)"});
