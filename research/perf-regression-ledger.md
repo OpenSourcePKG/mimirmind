@@ -3,6 +3,24 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-07 — 8.34 admin API + admin UI DEPLOYED on GB10 prod (bin 1afbde2d, 21:06)
+
+Binary 1afbde2d (perf-src + 8.34.2-8.34.8, commits 96bad91..HEAD), profile unchanged.
+Admin UI dist in `build-cudnn/admin`. Rollback: `build-cudnn/mimirmind.prodbak_8349`
+(0ef88d23) and remove `build-cudnn/admin`; perf-src originals in
+`backup-8349/perfsrc_orig_modified.tgz`.
+
+- No compute change: server/admin code only (key store, per-key usage, sessions,
+  system time series sampler every 5 s, login cookie, static UI).
+- kolibri1 smoke: needle/followup ok, tool ok, health 200, illegal 0, embed side-model
+  bit-identical to the 5.21.31 deploy.
+- Pegenaut 108/122 checks, 0 regressions vs the 5.21.31 deploy.
+- Greedy vs 5.21.31 deploy 6/12 (restart noise on kolibri1, earlier deploys 5-8/12).
+- Admin live test 33/33: login cookie (HttpOnly/SameSite/Secure), CSRF 403, cookie
+  rejected on inference, key create/usage, revoke + abort of a running stream and a
+  blocking request, revoke without abort, sessions with live progress, time series
+  with NVML util/power/clock/temp on GB10 (NVML gives no memory values there).
+
 ## 2026-12-06 — 5.21.31 condense live requests DEPLOYED on GB10 prod (bin 0ef88d23, 19:26)
 
 Binary 0ef88d23 (a9cf542), profile unchanged (96f8c352). Rollback:
