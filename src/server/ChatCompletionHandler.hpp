@@ -29,6 +29,7 @@ namespace mimirmind::server {
 
 class RequestDispatcher;
 class RequestTracker;
+class SessionTracker;
 class TenantMetrics;
 class InflightKeyRegistry;
 struct ChatRequest;
@@ -44,6 +45,7 @@ class ChatCompletionHandler {
 public:
     ChatCompletionHandler(RequestDispatcher&        dispatcher,
                            RequestTracker&           tracker,
+                           SessionTracker&           sessions,
                            TenantMetrics&            metrics,
                            InflightKeyRegistry&      inflight,
                            const ServerConfig&        cfg);
@@ -95,6 +97,7 @@ private:
 
     RequestDispatcher&         _dispatcher;
     RequestTracker&            _tracker;
+    SessionTracker&            _sessions;
     TenantMetrics&             _metrics;
     InflightKeyRegistry&       _inflight;
     const ServerConfig&        _cfg;

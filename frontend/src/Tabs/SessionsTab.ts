@@ -1,5 +1,5 @@
 import type {SessionService} from '../Api/SessionService.js';
-import type {LiveRequest, SessionEntry} from '../Types/SessionTypes.js';
+import type {SessionEntry, SessionRequest} from '../Types/SessionTypes.js';
 import {Dom} from '../Ui/Dom.js';
 import {Format} from '../Ui/Format.js';
 import {Tab} from '../Ui/Tab.js';
@@ -19,7 +19,7 @@ export class SessionsTab extends Tab {
     private readonly activeBox: HTMLElement = Dom.el('div', {});
     private readonly historyBox: HTMLElement = Dom.el('div', {});
     private readonly moreBtn: HTMLButtonElement;
-    private historyCursor: string | null = null;
+    private historyCursor: number | null = null;
     private historyRows: SessionEntry[] = [];
     private historyLoaded = false;
 
@@ -44,7 +44,7 @@ export class SessionsTab extends Tab {
                 active.sessions.map((s) => [
                     s.key_name, s.tenant_id, Format.duration(s.started_at),
                     Format.int(s.requests), `${Format.int(s.prompt_tokens)} / ${Format.int(s.completion_tokens)}`,
-                    s.models.join(', '), SessionsTab.liveList(s.live ?? [])
+                    s.models.join(', '), SessionsTab.liveList(s.requests_detail ?? [])
                 ])));
 
         // History is not polled — load once, then on demand.
@@ -78,14 +78,28 @@ export class SessionsTab extends Tab {
                 ])));
     }
 
-    private static liveList(live: LiveRequest[]): Node {
-        if (live.length === 0) {
+    private static liveList(requests: SessionRequest[]): Node {
+        const running = requests.filter((r) => r.status === 'running');
+
+        if (running.length === 0) {
             return Dom.el('span', {class: 'muted'}, 'idle');
         }
 
-        return Dom.el('ul', {class: 'live-list'}, ...live.map((r) => Dom.el('li', {},
-            `${r.model} · ${r.phase} · prefill ${r.prefill_done}/${r.prefill_total} · decode ${r.decode_done}/${r.decode_total}`,
-            r.tokens_per_second !== undefined ? ` · ${r.tokens_per_second.toFixed(1)} tok/s` : '')));
+        return Dom.el('ul', {class: 'live-list'}, ...running.map((r) => Dom.el('li', {}, SessionsTab.progress(r))));
+    }
+
+    private static progress(r: SessionRequest): string {
+        const live = r.live;
+
+        if (live === undefined) {
+            return `${r.model} · queued`;
+        }
+
+        const phase = live.prefill.done
+            ? `decode ${live.decode.tokens_emitted}/${live.decode.max_new_tokens}`
+            : `prefill ${live.prefill.blocks_done}/${live.prefill.blocks_total}`;
+
+        return `${r.model} · ${phase} · ${(live.elapsed_ms / 1000).toFixed(1)} s`;
     }
 
 }

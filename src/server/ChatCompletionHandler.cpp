@@ -9,6 +9,7 @@
 #include "server/PromptTrimmer.hpp"
 #include "server/RequestDispatcher.hpp"
 #include "server/RequestTracker.hpp"
+#include "server/SessionTracker.hpp"
 #include "server/SseEncoder.hpp"
 #include "server/TenantMetrics.hpp"
 #include "server/LogprobsBuilder.hpp"
@@ -237,11 +238,13 @@ inline bool callsMissingRequired(
 
 ChatCompletionHandler::ChatCompletionHandler(RequestDispatcher&        dispatcher,
                                               RequestTracker&           tracker,
+                                              SessionTracker&           sessions,
                                               TenantMetrics&            metrics,
                                               InflightKeyRegistry&      inflight,
                                               const ServerConfig&        cfg)
     : _dispatcher{dispatcher},
       _tracker{tracker},
+      _sessions{sessions},
       _metrics{metrics},
       _inflight{inflight},
       _cfg{cfg} {}
@@ -876,6 +879,8 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
     _tracker.begin(respId, promptIds.size(),
                    params.maxNewTokens, /*streaming=*/false);
     RequestTracker::Guard requestGuard{&_tracker, respId};
+    // 8.34.6 — book this request on the key's session (metadata only).
+    const auto sessionScope = _sessions.beginRequest(keyId, respId, target->id, /*stream=*/false);
 
     auto onPrefillProgress =
         [this, &respId, &ticket](const runtime::InferenceEngine::PrefillProgress& p)
@@ -1021,6 +1026,7 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
     // 8.34.3 — the key was revoked with abortInFlight while this request ran:
     // answer like an auth failure instead of returning a truncated completion.
     if (ticket->aborted()) {
+        sessionScope->aborted();
         MM_LOG_INFO("server", "request {}: aborted — API key {} revoked",
                     respId, ticket->keyId());
         sendError(res, 403, "permission_error", "API key revoked");
@@ -1374,6 +1380,7 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
     _metrics.recordSuccess(tenant, promptIds.size(), visible.size(),
                            stats.packageJoules, stats.prefillMs, stats.decodeMs,
                            echoModel, keyId);
+    sessionScope->succeeded(promptIds.size(), visible.size(), stats.prefillMs, finish);
     sendJson(res, 200, response);
 }
 
@@ -1450,6 +1457,8 @@ void ChatCompletionHandler::handleStream(const ChatRequest& cr,
     // before the stream runs), so the request stays abortable throughout.
     state->keyId     = core::security::ScopedTenant::activeKeyId();
     state->ticket    = _inflight.enter(state->keyId);
+    // 8.34.6 — session record; booked when the stream state is released.
+    state->session   = _sessions.beginRequest(state->keyId, respId, echoModel, /*stream=*/true);
     state->includeUsage = cr.includeUsage;
     state->toolCallsEnabled = !cr.tools.empty() && cr.toolChoice != "none";
     state->toolFormat       = model::ChatTemplate::toolFormatFromArch(
@@ -1915,6 +1924,7 @@ bool ChatCompletionHandler::runStreamSession(
                             state->respId,
                             cancelledInPrefill ? "prefill" : "decode",
                             emittedTokens, stats.prefillMs);
+                if (state->session) state->session->cancelled();
                 sink.done();
                 return false;
             }
@@ -1923,6 +1933,7 @@ bool ChatCompletionHandler::runStreamSession(
             // structured permission error + a proper finish/[DONE] so the
             // client does not treat it as a retryable truncated stream.
             if (state->ticket && state->ticket->aborted()) {
+                if (state->session) state->session->aborted();
                 MM_LOG_INFO("server", "stream {}: aborted — API key {} revoked",
                             state->respId, state->ticket->keyId());
                 json errChunk = SseEncoder::streamChunkSkeleton(state->respId,
@@ -2210,6 +2221,10 @@ bool ChatCompletionHandler::runStreamSession(
                 state->tenantId, state->promptIds.size(), emittedTokens,
                 stats.packageJoules, stats.prefillMs, stats.decodeMs,
                 state->echoModel, state->keyId);
+            if (state->session) {
+                state->session->succeeded(state->promptIds.size(), emittedTokens,
+                                          stats.prefillMs, finish);
+            }
 
             sink.done();
             return false;

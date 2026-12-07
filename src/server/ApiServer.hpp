@@ -160,6 +160,8 @@ struct AuthConfig {
     /// Append-only JSONL audit trail of admin mutations (8.34.3). Empty →
     /// server log only.
     std::string                                  auditPath{};
+    /// Closed-session history, JSONL (8.34.6). Empty → memory only.
+    std::string                                  sessionHistoryPath{};
 };
 
 struct ServerConfig {

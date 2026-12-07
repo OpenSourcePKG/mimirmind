@@ -7,6 +7,8 @@
 #include "server/AdminKeyHandler.hpp"
 #include "server/InflightKeyRegistry.hpp"
 #include "server/KeyUsageMetrics.hpp"
+#include "server/AdminSessionHandler.hpp"
+#include "server/SessionTracker.hpp"
 
 #include "server/ApiHelpers.hpp"
 #include "server/ChatCompletionHandler.hpp"
@@ -132,6 +134,9 @@ struct ApiServer::Impl {
     InflightKeyRegistry                   inflightKeys;
     AdminAuditLog                         auditLog;
     AdminKeyHandler                       adminKeys;
+    // 8.34.6 — sessions (keys in active use) + history; before chatHandler.
+    SessionTracker                        sessions;
+    AdminSessionHandler                   adminSessions;
 
     // Populates /v1/system/info (static) and /v1/system/status (dynamic).
     // Owns the RAPL power baseline snapshot captured at construction.
@@ -180,8 +185,10 @@ struct ApiServer::Impl {
           tenantMetrics{cfg.tenantMetricsPath},
           auditLog{cfg.auth.auditPath},
           adminKeys{cfg.auth.store, inflightKeys, auditLog, keyUsage},
+          sessions{SessionTracker::Options{.historyPath = cfg.auth.sessionHistoryPath}},
+          adminSessions{sessions},
           statusBuilder{engine, dispatcher, requestTracker, cfg.modelId},
-          chatHandler{dispatcher, requestTracker, tenantMetrics, inflightKeys, cfg},
+          chatHandler{dispatcher, requestTracker, sessions, tenantMetrics, inflightKeys, cfg},
           rerankHandler{std::move(rerankers), cfg},
           embeddingsHandler{std::move(embedders), cfg},
           decideHandler{std::move(deciders), cfg},
@@ -287,6 +294,7 @@ struct ApiServer::Impl {
                 // reads the label; the operator-only routes read isAdmin.
                 core::security::ScopedTenant::set(hit->tenantId, hit->isAdmin, hit->id);
                 keyUsage.touch(hit->id);   // 8.34.4 last_used_at, any route
+                sessions.activity(hit->id, hit->name, hit->tenantId);   // 8.34.6
                 return HR::Unhandled;
             });
     }
@@ -446,6 +454,25 @@ struct ApiServer::Impl {
                        if (!requireAdmin(res)) return;
                        sendAdmin(res, adminKeys.usage(
                            req.matches[1].str(), req.get_param_value("hours")));
+                   });
+        // 8.34.6 — sessions = keys in active use (metadata only).
+        server->Get("/v1/admin/sessions/active",
+                   [this](const httplib::Request&, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       sendAdmin(res, adminSessions.active(requestTracker.buildStatusBlock()));
+                   });
+        server->Get("/v1/admin/sessions/history",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       sendAdmin(res, adminSessions.history(
+                           req.get_param_value("key_id"), req.get_param_value("since"),
+                           req.get_param_value("cursor"), req.get_param_value("limit")));
+                   });
+        server->Get(R"(/v1/admin/sessions/(s[0-9a-f]{1,32}))",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       sendAdmin(res, adminSessions.get(req.matches[1].str(),
+                                                        requestTracker.buildStatusBlock()));
                    });
         server->Delete(R"(/v1/admin/keys/([A-Za-z0-9]{1,32}))",
                       [this](const httplib::Request& req, httplib::Response& res) {

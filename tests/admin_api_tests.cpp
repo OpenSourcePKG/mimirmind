@@ -13,6 +13,8 @@
 #include "server/InflightKeyRegistry.hpp"
 #include "server/IsoTime.hpp"
 #include "server/KeyUsageMetrics.hpp"
+#include "server/AdminSessionHandler.hpp"
+#include "server/SessionTracker.hpp"
 #include "server/RequestAbort.hpp"
 
 #include <nlohmann/json.hpp>
@@ -307,6 +309,115 @@ TEST(usage_route_and_list_summary) {
     EXPECT_EQ(f.handler.usage(id, "abc").status, 400);
     EXPECT_EQ(f.handler.usage(id, "0").status, 400);
     EXPECT_EQ(f.handler.usage("knotthere", "24").status, 404);
+}
+
+TEST(session_opens_tracks_requests_and_closes_after_idle) {
+    std::int64_t now = 1796670000;
+    srv::SessionTracker t{srv::SessionTracker::Options{.idleTimeoutSeconds = 300},
+                          [&now] { return now; }};
+    t.activity("", "x", "x");                        // auth off: ignored
+    t.activity("kA", "svc", "team");
+    {
+        auto r = t.beginRequest("kA", "chatcmpl-1", "qwen", true);
+        now += 400;                                   // running request keeps it open
+        auto a = t.activeJson(nlohmann::json{{"chatcmpl-1", {{"elapsed_ms", 5}}}});
+        EXPECT_EQ(a["sessions"].size(), std::size_t{1});
+        EXPECT_EQ(a["sessions"][0]["running_requests"].get<int>(), 1);
+        EXPECT_EQ(a["sessions"][0]["requests_detail"][0]["status"].get<std::string>(),
+                  std::string{"running"});
+        EXPECT_TRUE(a["sessions"][0]["requests_detail"][0].contains("live"));
+        r->succeeded(100, 20, 33.0, "stop");
+    }
+    {
+        auto r = t.beginRequest("kA", "chatcmpl-2", "gemma", false);
+        r->aborted();
+    }
+    { auto r = t.beginRequest("kA", "chatcmpl-3", "qwen", false); }   // failed (default)
+
+    auto a = t.activeJson(nlohmann::json::object());
+    const auto& s = a["sessions"][0];
+    EXPECT_EQ(s["key_name"].get<std::string>(), std::string{"svc"});
+    EXPECT_EQ(s["requests"].get<int>(), 3);
+    EXPECT_EQ(s["prompt_tokens"].get<int>(), 100);
+    EXPECT_EQ(s["errors"].get<int>(), 1);
+    EXPECT_EQ(s["models"].size(), std::size_t{2});
+    EXPECT_EQ(s["requests_detail"][0]["status"].get<std::string>(), std::string{"failed"});
+    EXPECT_EQ(s["requests_detail"][1]["status"].get<std::string>(), std::string{"aborted"});
+    EXPECT_EQ(s["requests_detail"][2]["finish_reason"].get<std::string>(), std::string{"stop"});
+    const std::string sid = s["session_id"].get<std::string>();
+
+    now += 299;
+    EXPECT_EQ(t.activeJson(nlohmann::json::object())["sessions"].size(), std::size_t{1});
+    now += 1;                                         // idle timeout reached
+    EXPECT_EQ(t.activeJson(nlohmann::json::object())["sessions"].size(), std::size_t{0});
+    auto h = t.historyJson({});
+    EXPECT_EQ(h["sessions"].size(), std::size_t{1});
+    EXPECT_EQ(h["sessions"][0]["session_id"].get<std::string>(), sid);
+    EXPECT_FALSE(h["sessions"][0].contains("requests_detail"));
+    auto one = t.sessionJson(sid, nlohmann::json::object());
+    EXPECT_TRUE(one.has_value());
+    EXPECT_FALSE((*one)["active"].get<bool>());
+    EXPECT_EQ((*one)["requests_detail"].size(), std::size_t{3});
+
+    t.activity("kA", "svc", "team");                  // new session afterwards
+    auto a2 = t.activeJson(nlohmann::json::object());
+    EXPECT_TRUE(a2["sessions"][0]["session_id"].get<std::string>() != sid);
+}
+
+TEST(session_history_persists_filters_and_pages) {
+    const auto path = (std::filesystem::temp_directory_path() /
+                       ("mm_sessions_" + std::to_string(::getpid()) + ".jsonl")).string();
+    std::filesystem::remove(path);
+    std::int64_t now = 1796670000;
+    {
+        srv::SessionTracker t{srv::SessionTracker::Options{.historyPath = path},
+                              [&now] { return now; }};
+        for (int i = 0; i < 5; ++i) {
+            t.activity(i % 2 == 0 ? "kA" : "kB", "n", "t");
+            now += 1000;                              // each closes the previous one
+            t.sweep();
+        }
+        { auto r = t.beginRequest("kA", "chatcmpl-x", "qwen", false); r->succeeded(1, 2, 0, "stop"); }
+    }   // destructor closes the open session into the file
+    EXPECT_EQ(std::filesystem::status(path).permissions() & std::filesystem::perms::others_read,
+              std::filesystem::perms::none);
+    {
+        srv::SessionTracker t{srv::SessionTracker::Options{.historyPath = path},
+                              [&now] { return now; }};
+        EXPECT_EQ(t.historyJson({})["sessions"].size(), std::size_t{6});
+        auto kA = t.historyJson({.keyId = "kA"});
+        EXPECT_EQ(kA["sessions"].size(), std::size_t{4});
+        EXPECT_EQ(kA["sessions"][0]["prompt_tokens"].get<int>(), 1);   // newest first
+        auto p1 = t.historyJson({.limit = 4});
+        EXPECT_EQ(p1["sessions"].size(), std::size_t{4});
+        EXPECT_EQ(p1["next_cursor"].get<int>(), 4);
+        auto p2 = t.historyJson({.offset = 4, .limit = 4});
+        EXPECT_EQ(p2["sessions"].size(), std::size_t{2});
+        EXPECT_TRUE(p2["next_cursor"].is_null());
+    }
+    now += 31 * 86400;                                // past 30-day retention
+    {
+        srv::SessionTracker t{srv::SessionTracker::Options{.historyPath = path},
+                              [&now] { return now; }};
+        EXPECT_EQ(t.historyJson({})["sessions"].size(), std::size_t{0});
+    }
+    std::filesystem::remove(path);
+}
+
+TEST(session_admin_handler_validates_params) {
+    srv::SessionTracker      t;
+    srv::AdminSessionHandler h{t};
+    EXPECT_EQ(h.history("", "", "", "").status, 200);
+    EXPECT_EQ(h.history("", "yesterday", "", "").status, 400);
+    EXPECT_EQ(h.history("", "", "-1", "").status, 400);
+    EXPECT_EQ(h.history("", "", "", "0").status, 400);
+    EXPECT_EQ(h.history("", "", "", "501").status, 400);
+    EXPECT_EQ(h.history("", "2026-12-01T00:00:00Z", "10", "20").status, 200);
+    EXPECT_EQ(h.get("s1", nlohmann::json::object()).status, 404);
+    const auto live = srv::AdminSessionHandler::liveById(
+        nlohmann::json{{"active", true}, {"requests", {{{"request_id", "r1"}, {"elapsed_ms", 1}}}}});
+    EXPECT_TRUE(live.contains("r1"));
+    EXPECT_TRUE(srv::AdminSessionHandler::liveById(nlohmann::json{{"active", false}}).empty());
 }
 
 int main() { return mm::test::run(); }
