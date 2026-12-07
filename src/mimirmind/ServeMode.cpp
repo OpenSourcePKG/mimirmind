@@ -219,7 +219,8 @@ void provisionAuth(const ::mimirmind::core::config::AuthSettings& in,
     const std::filesystem::path storeFile =
         in.storeFile.empty() ? (dir / "mimir-apikeys.json")
                              : std::filesystem::path{in.storeFile};
-    out.store = std::make_shared<sec::ApiKeyStore>(storeFile.string());
+    out.store     = std::make_shared<sec::ApiKeyStore>(storeFile.string());
+    out.auditPath = (storeFile.parent_path() / "mimir-admin-audit.jsonl").string();
     sec::ApiKeyStore& store = *out.store;
 
     for (const std::string& raw : in.keys) {

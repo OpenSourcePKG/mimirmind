@@ -2,7 +2,7 @@ import type {ApiClient} from './ApiClient.js';
 import type {SessionListResponse} from '../Types/SessionTypes.js';
 
 export interface SessionHistoryQuery {
-    keyId?: string;
+    key_id?: string;
     since?: string;
     limit?: number;
     cursor?: string;
@@ -20,8 +20,8 @@ export class SessionService {
     public history(query: SessionHistoryQuery = {}): Promise<SessionListResponse> {
         const params = new URLSearchParams();
 
-        if (query.keyId) {
-            params.set('key', query.keyId);
+        if (query.key_id) {
+            params.set('key', query.key_id);
         }
 
         if (query.since) {

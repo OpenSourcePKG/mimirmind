@@ -8,28 +8,28 @@
 
 /** A request currently running inside an active session. */
 export interface LiveRequest {
-    requestId: string;
+    request_id: string;
     model: string;
     phase: string;
-    prefillDone: number;
-    prefillTotal: number;
-    decodeDone: number;
-    decodeTotal: number;
-    tokensPerSecond?: number;
+    prefill_done: number;
+    prefill_total: number;
+    decode_done: number;
+    decode_total: number;
+    tokens_per_second?: number;
     slot?: number;
 }
 
 export interface SessionEntry {
-    sessionId: string;
-    keyId: string;
-    keyName: string;
-    tenantId: string;
-    startedAt: string;
-    lastActivityAt: string;
-    endedAt?: string | null;
+    session_id: string;
+    key_id: string;
+    key_name: string;
+    tenant_id: string;
+    started_at: string;
+    last_activity_at: string;
+    ended_at?: string | null;
     requests: number;
-    promptTokens: number;
-    completionTokens: number;
+    prompt_tokens: number;
+    completion_tokens: number;
     errors: number;
     models: string[];
     live?: LiveRequest[];
@@ -38,5 +38,5 @@ export interface SessionEntry {
 /** `GET /v1/admin/sessions/active` and `/v1/admin/sessions/history`. */
 export interface SessionListResponse {
     sessions: SessionEntry[];
-    nextCursor?: string | null;
+    next_cursor?: string | null;
 }

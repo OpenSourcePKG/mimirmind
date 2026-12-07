@@ -51,16 +51,16 @@ export class SystemTab extends Tab {
             samples.map(pick).filter((v): v is number => v !== undefined);
 
         this.charts.replaceChildren(
-            new Sparkline('GPU utilization', Format.percent, 100).render(series((s) => s.gpuUtilPct)),
-            new Sparkline('GPU temperature', (v) => `${v.toFixed(0)} °C`).render(series((s) => s.gpuTempC)),
-            new Sparkline('GPU power', (v) => `${v.toFixed(0)} W`).render(series((s) => s.gpuPowerW)),
-            new Sparkline('CPU load', Format.percent, 100).render(series((s) => s.cpuLoadPct)),
-            new Sparkline('Host RAM used', Format.bytes).render(series((s) => s.ramUsedBytes)),
-            new Sparkline('VRAM used', Format.bytes).render(series((s) => s.vramUsedBytes)),
-            new Sparkline('Busy slots', Format.int).render(series((s) => s.slotsBusy)),
-            new Sparkline('Queue depth', Format.int).render(series((s) => s.queueDepth)),
-            new Sparkline('Decode tok/s', (v) => v.toFixed(1)).render(series((s) => s.decodeTokS)),
-            new Sparkline('Prefill tok/s', (v) => v.toFixed(0)).render(series((s) => s.prefillTokS)));
+            new Sparkline('GPU utilization', Format.percent, 100).render(series((s) => s.gpu_util_pct)),
+            new Sparkline('GPU temperature', (v) => `${v.toFixed(0)} °C`).render(series((s) => s.gpu_temp_c)),
+            new Sparkline('GPU power', (v) => `${v.toFixed(0)} W`).render(series((s) => s.gpu_power_w)),
+            new Sparkline('CPU load', Format.percent, 100).render(series((s) => s.cpu_load_pct)),
+            new Sparkline('Host RAM used', Format.bytes).render(series((s) => s.ram_used_bytes)),
+            new Sparkline('VRAM used', Format.bytes).render(series((s) => s.vram_used_bytes)),
+            new Sparkline('Busy slots', Format.int).render(series((s) => s.slots_busy)),
+            new Sparkline('Queue depth', Format.int).render(series((s) => s.queue_depth)),
+            new Sparkline('Decode tok/s', (v) => v.toFixed(1)).render(series((s) => s.decode_tok_s)),
+            new Sparkline('Prefill tok/s', (v) => v.toFixed(0)).render(series((s) => s.prefill_tok_s)));
     }
 
     private async loadStatus(): Promise<void> {

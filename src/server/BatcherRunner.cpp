@@ -3,6 +3,8 @@
 
 #include "server/BatcherRunner.hpp"
 
+#include "server/RequestAbort.hpp"
+
 #include "model/ToolCallConstraint.hpp"
 #include "runtime/serving/ContinuousBatcher.hpp"
 
@@ -22,13 +24,19 @@ std::vector<std::int32_t> BatcherRunner::run(
         const std::function<void(const runtime::TokenLogprobs&)>* onLp,
         runtime::GenerateStats*                    outStats,
         const std::function<void(const runtime::InferenceEngine::PrefillDone&)>*
-                                                   onPrefillDone) {
+                                                   onPrefillDone,
+        RequestAbort*                              abort) {
     // 8.19.5: hand the request's sampling params to the batcher so the slot
     // decodes with them (temperature<=0 stays the greedy fast path).
     // 8.19.13.2: an optional tool-call grammar constraint rides along.
     auto req = batcher.submit(std::move(promptIds), params.maxNewTokens,
                               std::move(stopIds), std::move(tenantId),
                               params.sampling, std::move(constraint));
+    // 8.34.3 — an admin revoke with abortInFlight cancels the request right
+    // away, even before its first token (queued / long prefill).
+    if (abort != nullptr) {
+        abort->onAbort([&batcher, req] { batcher.cancel(req); });
+    }
     std::vector<std::int32_t> out;
     std::size_t  next = 0;
     std::int32_t t    = 0;

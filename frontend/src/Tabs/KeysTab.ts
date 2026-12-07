@@ -28,7 +28,7 @@ export class KeysTab extends Tab {
         this.body.replaceChildren(list.length === 0
             ? Dom.el('p', {class: 'muted'}, 'No keys.')
             : Dom.table(
-                ['Name', 'Key', 'Tenant', 'Role', 'Status', 'Tokens (in / out)', 'Requests', 'Last used', 'Created', ''],
+                ['Name', 'Key', 'Tenant', 'Role', 'Status', 'Running', 'Tokens (in / out)', 'Requests', 'Last used', 'Created', ''],
                 list.map((k) => this.row(k))));
     }
 
@@ -38,14 +38,15 @@ export class KeysTab extends Tab {
 
         return [
             Dom.el('span', {}, k.name, k.pinned ? Dom.el('span', {class: 'badge', title: 'from config, read-only'}, 'config') : null),
-            Dom.el('code', {}, k.displayPrefix),
-            document.createTextNode(k.tenantId),
+            Dom.el('code', {}, k.display_prefix),
+            document.createTextNode(k.tenant_id),
             document.createTextNode(k.role),
             status,
-            document.createTextNode(usage ? `${Format.int(usage.promptTokens)} / ${Format.int(usage.completionTokens)}` : '–'),
+            document.createTextNode(Format.int(k.inflight_requests ?? 0)),
+            document.createTextNode(usage ? `${Format.int(usage.prompt_tokens)} / ${Format.int(usage.completion_tokens)}` : '–'),
             document.createTextNode(Format.int(usage?.requests)),
-            document.createTextNode(Format.time(k.lastUsedAt)),
-            document.createTextNode(Format.time(k.createdAt)),
+            document.createTextNode(Format.time(k.last_used_at)),
+            document.createTextNode(Format.time(k.created_at)),
             this.actions(k)
         ];
     }
@@ -86,7 +87,7 @@ export class KeysTab extends Tab {
         const choice = await new RevokeKeyDialog(k.name).open();
 
         if (choice !== null) {
-            await this.run(() => this.keys.revoke(k.id, choice.abortInFlight));
+            await this.run(() => this.keys.revoke(k.id, choice.abort_in_flight));
         }
     }
 

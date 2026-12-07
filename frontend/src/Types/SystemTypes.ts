@@ -2,23 +2,23 @@
 
 export interface SystemSample {
     t: string;
-    gpuUtilPct?: number;
-    gpuTempC?: number;
-    gpuPowerW?: number;
-    gpuClockMhz?: number;
-    cpuLoadPct?: number;
-    ramUsedBytes?: number;
-    ramTotalBytes?: number;
-    vramUsedBytes?: number;
-    slotsBusy?: number;
-    slotsTotal?: number;
-    queueDepth?: number;
-    decodeTokS?: number;
-    prefillTokS?: number;
+    gpu_util_pct?: number;
+    gpu_temp_c?: number;
+    gpu_power_w?: number;
+    gpu_clock_mhz?: number;
+    cpu_load_pct?: number;
+    ram_used_bytes?: number;
+    ram_total_bytes?: number;
+    vram_used_bytes?: number;
+    slots_busy?: number;
+    slots_total?: number;
+    queue_depth?: number;
+    decode_tok_s?: number;
+    prefill_tok_s?: number;
 }
 
 /** `GET /v1/admin/system/timeseries`. */
 export interface SystemTimeseriesResponse {
-    intervalMs: number;
+    interval_ms: number;
     samples: SystemSample[];
 }

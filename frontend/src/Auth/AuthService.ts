@@ -29,7 +29,7 @@ export class AuthService {
         try {
             const res = await this.api.post<LoginResponse>('/v1/admin/login', {key: adminKey});
 
-            this.state = {mode: 'cookie', label: res.keyName};
+            this.state = {mode: 'cookie', label: res.key_name};
 
             return this.state;
         } catch (err) {
@@ -57,7 +57,7 @@ export class AuthService {
         try {
             const res = await this.api.get<LoginResponse>('/v1/admin/session');
 
-            this.state = {mode: 'cookie', label: res.keyName};
+            this.state = {mode: 'cookie', label: res.key_name};
         } catch {
             this.state = null;
         }

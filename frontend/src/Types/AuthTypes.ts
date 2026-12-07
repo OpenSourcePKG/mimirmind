@@ -2,8 +2,8 @@
 
 /** `POST /v1/admin/login` / `GET /v1/admin/session` answer. The cookie carries the session. */
 export interface LoginResponse {
-    keyName: string;
-    expiresAt: string;
+    key_name: string;
+    expires_at: string;
 }
 
 /**

@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Stefan Werfling
+
+#pragma once
+
+#include "core/security/ApiKey.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace mimirmind::core::security {
+class ApiKeyStore;
+}
+
+namespace mimirmind::server {
+
+class AdminAuditLog;
+class InflightKeyRegistry;
+
+/// Status + JSON body of one admin API answer (transport-agnostic, so the
+/// handler is unit-testable without an HTTP server).
+struct AdminResponse {
+    int            status{200};
+    nlohmann::json body{};
+};
+
+/**
+ * API key management routes (roadmap 8.34.3). All admin-only — the caller
+ * (ApiServer) gates on `requireAdmin` before dispatching here.
+ *
+ *   GET    /v1/admin/keys          → 200 {keys:[…]}
+ *   POST   /v1/admin/keys          → 201 {key, secret}   (secret shown once)
+ *   PATCH  /v1/admin/keys/{id}     → 200 {key, aborted_requests}
+ *   DELETE /v1/admin/keys/{id}     → 200 {id, deleted:true}
+ *
+ * JSON is snake_case like the rest of the engine API; timestamps are
+ * ISO-8601 UTC strings or null. Secrets and hashes are never returned.
+ * Revoking with `abort_in_flight: true` also stops the key's running
+ * chat requests (decision 8.34.1: the admin decides per action).
+ * Every mutation is written to the audit log with the acting key id.
+ */
+class AdminKeyHandler {
+public:
+    AdminKeyHandler(std::shared_ptr<core::security::ApiKeyStore> store,
+                    InflightKeyRegistry&                         inflight,
+                    AdminAuditLog&                               audit);
+
+    [[nodiscard]] AdminResponse list() const;
+    [[nodiscard]] AdminResponse create(std::string_view body, std::string_view actor);
+    [[nodiscard]] AdminResponse update(std::string_view id, std::string_view body,
+                                       std::string_view actor);
+    [[nodiscard]] AdminResponse remove(std::string_view id, std::string_view actor);
+
+    /// Public JSON shape of one key (no secret, no hash).
+    [[nodiscard]] nlohmann::json keyJson(const core::security::ApiKey& key) const;
+
+private:
+    [[nodiscard]] static AdminResponse error(int status, std::string_view type,
+                                             std::string_view message,
+                                             std::string_view param = {});
+
+    std::shared_ptr<core::security::ApiKeyStore> _store;
+    InflightKeyRegistry&                         _inflight;
+    AdminAuditLog&                               _audit;
+};
+
+} // namespace mimirmind::server

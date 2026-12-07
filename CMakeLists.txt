@@ -1578,6 +1578,10 @@ add_library(mimirmind_engine OBJECT
     src/server/ApiHelpers.cpp
     src/server/ApiServer.cpp
     src/server/ChatCompletionHandler.cpp
+    src/server/AdminAuditLog.cpp
+    src/server/AdminKeyHandler.cpp
+    src/server/InflightKeyRegistry.cpp
+    src/server/IsoTime.cpp
     src/server/ChatResponseBuilder.cpp
     src/server/ToolCallExtractor.cpp
     src/server/ToolCallSalvage.cpp
@@ -2073,6 +2077,25 @@ add_executable(security_tests
 target_include_directories(security_tests PRIVATE tests)
 
 target_link_libraries(security_tests PRIVATE mimirmind_core_common)
+
+# ---- admin_api_tests — pure-CPU tests for the admin key API (8.34.3) -------
+#
+# AdminKeyHandler (JSON in/out, no HTTP server), InflightKeyRegistry +
+# RequestAbort (per-key abort), IsoTime, AdminAuditLog.
+#
+# Run via:   cmake --build build --target admin_api_tests && build/admin_api_tests
+
+add_executable(admin_api_tests
+    tests/admin_api_tests.cpp
+    src/server/AdminAuditLog.cpp
+    src/server/AdminKeyHandler.cpp
+    src/server/InflightKeyRegistry.cpp
+    src/server/IsoTime.cpp
+)
+
+target_include_directories(admin_api_tests PRIVATE tests)
+
+target_link_libraries(admin_api_tests PRIVATE mimirmind_core_common)
 
 # ---- gdn_prefix_cache_tests — roadmap 5.28.1.0 Inc-0 correctness gate -------
 #

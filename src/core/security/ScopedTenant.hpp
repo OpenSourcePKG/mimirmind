@@ -25,15 +25,19 @@ namespace mimirmind::core::security {
  */
 class ScopedTenant {
 public:
-    explicit ScopedTenant(std::string tenantId, bool isAdmin = false)
-        : _previous{std::move(current())}, _previousAdmin{currentAdmin()} {
+    explicit ScopedTenant(std::string tenantId, bool isAdmin = false,
+                          std::string keyId = {})
+        : _previous{std::move(current())}, _previousAdmin{currentAdmin()},
+          _previousKeyId{std::move(currentKeyId())} {
         current()      = std::move(tenantId);
         currentAdmin() = isAdmin;
+        currentKeyId() = std::move(keyId);
     }
 
     ~ScopedTenant() {
         current()      = std::move(_previous);
         currentAdmin() = _previousAdmin;
+        currentKeyId() = std::move(_previousKeyId);
     }
 
     ScopedTenant(const ScopedTenant&)            = delete;
@@ -50,6 +54,10 @@ public:
     /// tenant key — the operator-only routes gate on this.
     [[nodiscard]] static bool activeIsAdmin() { return currentAdmin(); }
 
+    /// Stable id of the API key that authenticated the current thread's
+    /// request (8.34.3 — per-key abort, audit actor). Empty when auth is off.
+    [[nodiscard]] static const std::string& activeKeyId() { return currentKeyId(); }
+
     /// Directly set the current thread's tenant label + admin flag. Used by
     /// the auth pre-routing hook, whose lambda returns before the route
     /// handler runs, so an RAII guard would be destroyed too early — the
@@ -57,9 +65,11 @@ public:
     /// handler on the same pool thread. Cleared (empty tenant, non-admin)
     /// for open / unauthenticated paths so a reused thread never inherits a
     /// previous tenant's identity or privilege.
-    static void set(std::string tenantId, bool isAdmin = false) {
+    static void set(std::string tenantId, bool isAdmin = false,
+                    std::string keyId = {}) {
         current()      = std::move(tenantId);
         currentAdmin() = isAdmin;
+        currentKeyId() = std::move(keyId);
     }
 
 private:
@@ -71,9 +81,14 @@ private:
         static thread_local bool admin{false};
         return admin;
     }
+    static std::string& currentKeyId() {
+        static thread_local std::string keyId{};
+        return keyId;
+    }
 
     std::string _previous;
     bool        _previousAdmin;
+    std::string _previousKeyId;
 };
 
 } // namespace mimirmind::core::security

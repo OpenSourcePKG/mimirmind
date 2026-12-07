@@ -42,8 +42,8 @@ export class SessionsTab extends Tab {
             ? Dom.el('p', {class: 'muted'}, 'No key is active right now.')
             : Dom.table(['Key', 'Tenant', 'Since', 'Requests', 'Tokens (in / out)', 'Models', 'Running'],
                 active.sessions.map((s) => [
-                    s.keyName, s.tenantId, Format.duration(s.startedAt),
-                    Format.int(s.requests), `${Format.int(s.promptTokens)} / ${Format.int(s.completionTokens)}`,
+                    s.key_name, s.tenant_id, Format.duration(s.started_at),
+                    Format.int(s.requests), `${Format.int(s.prompt_tokens)} / ${Format.int(s.completion_tokens)}`,
                     s.models.join(', '), SessionsTab.liveList(s.live ?? [])
                 ])));
 
@@ -66,14 +66,14 @@ export class SessionsTab extends Tab {
 
         this.historyLoaded = true;
         this.historyRows = this.historyRows.concat(page.sessions);
-        this.historyCursor = page.nextCursor ?? null;
+        this.historyCursor = page.next_cursor ?? null;
         this.moreBtn.hidden = this.historyCursor === null;
         this.historyBox.replaceChildren(this.historyRows.length === 0
             ? Dom.el('p', {class: 'muted'}, 'No sessions recorded yet.')
             : Dom.table(['Key', 'Tenant', 'Start', 'Duration', 'Requests', 'Tokens (in / out)', 'Errors', 'Models'],
                 this.historyRows.map((s) => [
-                    s.keyName, s.tenantId, Format.time(s.startedAt), Format.duration(s.startedAt, s.endedAt ?? s.lastActivityAt),
-                    Format.int(s.requests), `${Format.int(s.promptTokens)} / ${Format.int(s.completionTokens)}`,
+                    s.key_name, s.tenant_id, Format.time(s.started_at), Format.duration(s.started_at, s.ended_at ?? s.last_activity_at),
+                    Format.int(s.requests), `${Format.int(s.prompt_tokens)} / ${Format.int(s.completion_tokens)}`,
                     Format.int(s.errors), s.models.join(', ')
                 ])));
     }
@@ -84,8 +84,8 @@ export class SessionsTab extends Tab {
         }
 
         return Dom.el('ul', {class: 'live-list'}, ...live.map((r) => Dom.el('li', {},
-            `${r.model} · ${r.phase} · prefill ${r.prefillDone}/${r.prefillTotal} · decode ${r.decodeDone}/${r.decodeTotal}`,
-            r.tokensPerSecond !== undefined ? ` · ${r.tokensPerSecond.toFixed(1)} tok/s` : '')));
+            `${r.model} · ${r.phase} · prefill ${r.prefill_done}/${r.prefill_total} · decode ${r.decode_done}/${r.decode_total}`,
+            r.tokens_per_second !== undefined ? ` · ${r.tokens_per_second.toFixed(1)} tok/s` : '')));
     }
 
 }

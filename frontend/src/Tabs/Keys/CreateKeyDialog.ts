@@ -29,11 +29,11 @@ export class CreateKeyDialog extends Dialog<CreateKeyRequest> {
             const req: CreateKeyRequest = {name: name.value.trim(), role: role.value as KeyRole};
 
             if (tenant.value.trim() !== '') {
-                req.tenantId = tenant.value.trim();
+                req.tenant_id = tenant.value.trim();
             }
 
             if (expires.value !== '') {
-                req.expiresAt = new Date(`${expires.value}T23:59:59`).toISOString();
+                req.expires_at = new Date(`${expires.value}T23:59:59`).toISOString();
             }
 
             this.close(req);

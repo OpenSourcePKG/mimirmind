@@ -2,7 +2,7 @@ import {Dialog} from '../../Ui/Dialog.js';
 import {Dom, type DomChild} from '../../Ui/Dom.js';
 
 export interface RevokeChoice {
-    abortInFlight: boolean;
+    abort_in_flight: boolean;
 }
 
 /**
@@ -26,7 +26,7 @@ export class RevokeKeyDialog extends Dialog<RevokeChoice> {
             Dom.el('label', {class: 'checkbox'}, abort, Dom.el('span', {}, 'Also stop requests that are running right now')),
             Dom.el('div', {class: 'modal-actions'},
                 Dom.button('Cancel', 'secondary', () => this.close(null)),
-                Dom.button('Block', 'danger', () => this.close({abortInFlight: abort.checked})))
+                Dom.button('Block', 'danger', () => this.close({abort_in_flight: abort.checked})))
         ];
     }
 

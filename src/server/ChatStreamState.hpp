@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "server/InflightKeyRegistry.hpp"
+
 #include "model/ChatTemplate.hpp"             // Style, ToolFormat
 #include "model/ResponseCleaner.hpp"
 #include "model/ToolCall.hpp"                 // ToolSpec
@@ -41,6 +43,9 @@ struct ChatStreamState {
     // different pool thread where the thread_local ScopedTenant no longer
     // holds this request's label.
     std::string                   tenantId;
+    // 8.34.3 — per-key in-flight registration; carries the abort signal
+    // for an admin revoke with abortInFlight. Null only in tests.
+    std::shared_ptr<InflightKeyRegistry::Ticket> ticket{};
     // Buffers a trailing incomplete UTF-8 codepoint between tokens
     // so SSE deltas always carry valid UTF-8.
     std::string                   utf8Pending;

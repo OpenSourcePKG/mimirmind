@@ -4,7 +4,8 @@ import type {
     CreateKeyRequest,
     CreateKeyResponse,
     KeyUsageResponse,
-    UpdateKeyRequest
+    UpdateKeyRequest,
+    UpdateKeyResponse
 } from '../Types/KeyTypes.js';
 
 /** API key management routes (roadmap 8.34.3 / 8.34.4). */
@@ -22,15 +23,15 @@ export class KeyService {
         return this.api.post<CreateKeyResponse>('/v1/admin/keys', req);
     }
 
-    public update(id: string, req: UpdateKeyRequest): Promise<ApiKeyEntry> {
-        return this.api.patch<ApiKeyEntry>(`/v1/admin/keys/${encodeURIComponent(id)}`, req);
+    public update(id: string, req: UpdateKeyRequest): Promise<UpdateKeyResponse> {
+        return this.api.patch<UpdateKeyResponse>(`/v1/admin/keys/${encodeURIComponent(id)}`, req);
     }
 
-    public revoke(id: string, abortInFlight: boolean): Promise<ApiKeyEntry> {
-        return this.update(id, {status: 'revoked', abortInFlight});
+    public revoke(id: string, abortInFlight: boolean): Promise<UpdateKeyResponse> {
+        return this.update(id, {status: 'revoked', abort_in_flight: abortInFlight});
     }
 
-    public unrevoke(id: string): Promise<ApiKeyEntry> {
+    public unrevoke(id: string): Promise<UpdateKeyResponse> {
         return this.update(id, {status: 'active'});
     }
 

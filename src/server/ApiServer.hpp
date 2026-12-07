@@ -157,6 +157,9 @@ struct AuthConfig {
     bool                                         enabled{false};
     std::shared_ptr<core::security::ApiKeyStore> store{
         std::make_shared<core::security::ApiKeyStore>()};
+    /// Append-only JSONL audit trail of admin mutations (8.34.3). Empty →
+    /// server log only.
+    std::string                                  auditPath{};
 };
 
 struct ServerConfig {

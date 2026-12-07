@@ -20,6 +20,7 @@
 #include "model/ToolCallConstraint.hpp"
 #include "server/BatcherRunner.hpp"
 #include "server/ChatStreamState.hpp"
+#include "server/InflightKeyRegistry.hpp"
 #include "server/ToolCallSalvage.hpp"
 #include "model/ToolCallParser.hpp"
 #include "model/ToolCallStreamDetector.hpp"
@@ -237,10 +238,12 @@ inline bool callsMissingRequired(
 ChatCompletionHandler::ChatCompletionHandler(RequestDispatcher&        dispatcher,
                                               RequestTracker&           tracker,
                                               TenantMetrics&            metrics,
+                                              InflightKeyRegistry&      inflight,
                                               const ServerConfig&        cfg)
     : _dispatcher{dispatcher},
       _tracker{tracker},
       _metrics{metrics},
+      _inflight{inflight},
       _cfg{cfg} {}
 
 bool ChatCompletionHandler::prepareChatRequest(
@@ -855,6 +858,10 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
     // start-to-finish on the blocking path, so the thread_local is stable.
     const std::string tenant = core::security::ScopedTenant::active();
 
+    // 8.34.3 — register with the per-key in-flight registry so an admin who
+    // revokes this key with abortInFlight can stop the request mid-flight.
+    const auto ticket = _inflight.enter(core::security::ScopedTenant::activeKeyId());
+
     runtime::GenerateStats stats;
     std::vector<std::int32_t> generated;
     std::vector<runtime::TokenLogprobs> lpVec;   // 8.19.14 part B (batcher path)
@@ -867,18 +874,18 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
     RequestTracker::Guard requestGuard{&_tracker, respId};
 
     auto onPrefillProgress =
-        [this, &respId](const runtime::InferenceEngine::PrefillProgress& p)
+        [this, &respId, &ticket](const runtime::InferenceEngine::PrefillProgress& p)
             -> bool {
             _tracker.updatePrefillProgress(respId, p.blocksDone, p.blocksTotal, p.elapsedMs);
-            return true;
+            return !ticket->aborted();
         };
     auto onPrefillDone =
         [this, &respId](const runtime::InferenceEngine::PrefillDone&) {
             _tracker.markPrefillDone(respId);
         };
-    auto onToken = [this, &respId](std::int32_t) -> bool {
+    auto onToken = [this, &respId, &ticket](std::int32_t) -> bool {
         _tracker.incrementDecodeTokens(respId);
-        return true;
+        return !ticket->aborted();
     };
 
     // M-Cuda.Batch D2e.2 — when a continuous batcher is wired for the
@@ -928,6 +935,9 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
             extraReqs.push_back(activeBatcher->submit(
                 promptIds, params.maxNewTokens, stopIds, tenant,
                 pi.sampling));
+            ticket->abort().onAbort([activeBatcher, r = extraReqs.back()] {
+                activeBatcher->cancel(r);
+            });
         }
     }
 
@@ -940,7 +950,9 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
                                           cr.responseFormat, cr.jsonSchema,
                                           tok),
                                       cr.logprobs ? &lpVec : nullptr,
-                                      /*onLp=*/nullptr, /*outStats=*/&stats);
+                                      /*onLp=*/nullptr, /*outStats=*/&stats,
+                                      /*onPrefillDone=*/nullptr,
+                                      &ticket->abort());
         } catch (const runtime::serving::ServingTenantQuotaError& e) {
             // Per-tenant fairness shed, not a bug: retryable 429.
             _metrics.recordQuotaRejected(tenant);
@@ -1000,6 +1012,15 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
                       std::string{"generate: "} + e.what());
             return;
         }
+    }
+
+    // 8.34.3 — the key was revoked with abortInFlight while this request ran:
+    // answer like an auth failure instead of returning a truncated completion.
+    if (ticket->aborted()) {
+        MM_LOG_INFO("server", "request {}: aborted — API key {} revoked",
+                    respId, ticket->keyId());
+        sendError(res, 403, "permission_error", "API key revoked");
+        return;
     }
 
     // Debug: dump the raw generated token IDs (pre-cleaning, incl. special
@@ -1421,6 +1442,9 @@ void ChatCompletionHandler::handleStream(const ChatRequest& cr,
     state->created   = created;
     state->echoModel = echoModel;
     state->tenantId  = core::security::ScopedTenant::active();
+    // 8.34.3 — lives as long as the SSE provider state (the handler returns
+    // before the stream runs), so the request stays abortable throughout.
+    state->ticket    = _inflight.enter(core::security::ScopedTenant::activeKeyId());
     state->includeUsage = cr.includeUsage;
     state->toolCallsEnabled = !cr.tools.empty() && cr.toolChoice != "none";
     state->toolFormat       = model::ChatTemplate::toolFormatFromArch(
@@ -1570,6 +1594,10 @@ bool ChatCompletionHandler::runStreamSession(
             };
 
             auto onToken = [&](std::int32_t id) -> bool {
+                // 8.34.3 — key revoked with abortInFlight: stop decoding.
+                if (state->ticket && state->ticket->aborted()) {
+                    return false;
+                }
                 if (isStop(id)) {
                     // Do not surface the stop token's text. The engine
                     // checks isStop on the next iteration and exits.
@@ -1737,7 +1765,8 @@ bool ChatCompletionHandler::runStreamSession(
                     // from onToken during a previous prefill call —
                     // rare but possible in edge flows), tell the engine
                     // to stop at the next barrier.
-                    if (clientGone) {
+                    if (clientGone ||
+                        (state->ticket && state->ticket->aborted())) {
                         return false;
                     }
                     const bool isFirst = (p.blocksDone == 1);
@@ -1831,7 +1860,10 @@ bool ChatCompletionHandler::runStreamSession(
                                               /*outLp=*/nullptr,
                                               onLpFn ? &onLpFn : nullptr,
                                               /*outStats=*/&stats,
-                                              &onPrefillDoneFn);
+                                              &onPrefillDoneFn,
+                                              state->ticket
+                                                  ? &state->ticket->abort()
+                                                  : nullptr);
                 } catch (const runtime::serving::ServingTenantQuotaError& e) {
                     // Race-path 429 (pre-check in handle() sheds the rest).
                     this->_metrics.recordQuotaRejected(state->tenantId);
@@ -1878,6 +1910,29 @@ bool ChatCompletionHandler::runStreamSession(
                             state->respId,
                             cancelledInPrefill ? "prefill" : "decode",
                             emittedTokens, stats.prefillMs);
+                sink.done();
+                return false;
+            }
+
+            // 8.34.3 — key revoked with abortInFlight: end the stream with a
+            // structured permission error + a proper finish/[DONE] so the
+            // client does not treat it as a retryable truncated stream.
+            if (state->ticket && state->ticket->aborted()) {
+                MM_LOG_INFO("server", "stream {}: aborted — API key {} revoked",
+                            state->respId, state->ticket->keyId());
+                json errChunk = SseEncoder::streamChunkSkeleton(state->respId,
+                                                    state->created,
+                                                    state->echoModel);
+                errChunk["error"] = json{
+                    {"message", "API key revoked"},
+                    {"type",    "permission_error"},
+                };
+                (void)SseEncoder::writeSseEvent(sink, errChunk);
+                (void)SseEncoder::writeSseEvent(
+                    sink,
+                    SseEncoder::buildFinishChunk(state->respId, state->created,
+                                                 state->echoModel, "stop"));
+                (void)SseEncoder::writeSseDone(sink);
                 sink.done();
                 return false;
             }

@@ -3,6 +3,10 @@
 
 #include "server/ApiServer.hpp"
 
+#include "server/AdminAuditLog.hpp"
+#include "server/AdminKeyHandler.hpp"
+#include "server/InflightKeyRegistry.hpp"
+
 #include "server/ApiHelpers.hpp"
 #include "server/ChatCompletionHandler.hpp"
 #include "server/RerankHandler.hpp"
@@ -118,6 +122,13 @@ struct ApiServer::Impl {
     // declared before chatHandler because the handler binds it by reference.
     TenantMetrics                         tenantMetrics;
 
+    // 8.34.3 — in-flight chat requests per API key id (admin revoke with
+    // abort_in_flight), the admin audit trail and the key management routes.
+    // Declared before chatHandler, which binds the registry by reference.
+    InflightKeyRegistry                   inflightKeys;
+    AdminAuditLog                         auditLog;
+    AdminKeyHandler                       adminKeys;
+
     // Populates /v1/system/info (static) and /v1/system/status (dynamic).
     // Owns the RAPL power baseline snapshot captured at construction.
     SystemStatusBuilder                   statusBuilder;
@@ -162,8 +173,10 @@ struct ApiServer::Impl {
           engine{dispatcher.defaultEnginePtr()},
           cfg{std::move(c)},
           tenantMetrics{cfg.tenantMetricsPath},
+          auditLog{cfg.auth.auditPath},
+          adminKeys{cfg.auth.store, inflightKeys, auditLog},
           statusBuilder{engine, dispatcher, requestTracker, cfg.modelId},
-          chatHandler{dispatcher, requestTracker, tenantMetrics, cfg},
+          chatHandler{dispatcher, requestTracker, tenantMetrics, inflightKeys, cfg},
           rerankHandler{std::move(rerankers), cfg},
           embeddingsHandler{std::move(embedders), cfg},
           decideHandler{std::move(deciders), cfg},
@@ -266,7 +279,7 @@ struct ApiServer::Impl {
                 // Carry the tenant label + admin flag for the rest of this
                 // request on this pool thread. Per-tenant serving admission
                 // reads the label; the operator-only routes read isAdmin.
-                core::security::ScopedTenant::set(hit->tenantId, hit->isAdmin);
+                core::security::ScopedTenant::set(hit->tenantId, hit->isAdmin, hit->id);
                 return HR::Unhandled;
             });
     }
@@ -402,6 +415,32 @@ struct ApiServer::Impl {
                        sendJson(res, 200,
                                 tenantMetrics.snapshotJson(cfg.batcher));
                    });
+        // 8.34.3 — API key management (admin-only). Ids are `k` + 12 hex.
+        server->Get("/v1/admin/keys",
+                   [this](const httplib::Request&, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       sendAdmin(res, adminKeys.list());
+                   });
+        server->Post("/v1/admin/keys",
+                    [this](const httplib::Request& req, httplib::Response& res) {
+                        if (!requireAdmin(res)) return;
+                        sendAdmin(res, adminKeys.create(
+                            req.body, core::security::ScopedTenant::activeKeyId()));
+                    });
+        server->Patch(R"(/v1/admin/keys/([A-Za-z0-9]{1,32}))",
+                     [this](const httplib::Request& req, httplib::Response& res) {
+                         if (!requireAdmin(res)) return;
+                         sendAdmin(res, adminKeys.update(
+                             req.matches[1].str(), req.body,
+                             core::security::ScopedTenant::activeKeyId()));
+                     });
+        server->Delete(R"(/v1/admin/keys/([A-Za-z0-9]{1,32}))",
+                      [this](const httplib::Request& req, httplib::Response& res) {
+                          if (!requireAdmin(res)) return;
+                          sendAdmin(res, adminKeys.remove(
+                              req.matches[1].str(),
+                              core::security::ScopedTenant::activeKeyId()));
+                      });
         server->Get("/metrics",
                    [this](const httplib::Request&, httplib::Response& res) {
                        if (!requireAdmin(res)) return;
@@ -570,6 +609,13 @@ struct ApiServer::Impl {
     // proceed. When auth is disabled there is no privilege distinction, so
     // the routes are as open as the rest of the API. A valid-but-non-admin
     // key gets a 403 (distinct from the 401 an invalid key already got).
+    // Admin answers carry secrets (POST /v1/admin/keys) or per-key state —
+    // never cache them.
+    static void sendAdmin(httplib::Response& res, const AdminResponse& r) {
+        res.set_header("Cache-Control", "no-store");
+        sendJson(res, r.status, r.body);
+    }
+
     bool requireAdmin(httplib::Response& res) {
         if (cfg.auth.enabled && !core::security::ScopedTenant::activeIsAdmin()) {
             sendError(res, 403, "forbidden",

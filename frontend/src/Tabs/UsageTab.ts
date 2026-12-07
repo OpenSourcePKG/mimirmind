@@ -45,9 +45,9 @@ export class UsageTab extends Tab {
         this.body.replaceChildren(
             Dom.table(['Key', 'Tenant', 'Requests', 'Prompt tokens', 'Completion tokens', 'Errors'],
                 list.map((k) => [
-                    k.name, k.tenantId,
-                    Format.int(k.usage?.requests), Format.int(k.usage?.promptTokens),
-                    Format.int(k.usage?.completionTokens), Format.int(k.usage?.errors)
+                    k.name, k.tenant_id,
+                    Format.int(k.usage?.requests), Format.int(k.usage?.prompt_tokens),
+                    Format.int(k.usage?.completion_tokens), Format.int(k.usage?.errors)
                 ])),
             Dom.el('div', {class: 'usage-chart-header'}, Dom.el('label', {}, Dom.el('span', {}, 'Hourly for key'), this.keySelect)),
             this.chart);
@@ -74,8 +74,8 @@ export class UsageTab extends Tab {
         }
 
         const usage = await this.keys.usage(id);
-        const prompt = usage.buckets.map((b) => b.promptTokens);
-        const completion = usage.buckets.map((b) => b.completionTokens);
+        const prompt = usage.buckets.map((b) => b.prompt_tokens);
+        const completion = usage.buckets.map((b) => b.completion_tokens);
         const requests = usage.buckets.map((b) => b.requests);
 
         this.chart.replaceChildren(

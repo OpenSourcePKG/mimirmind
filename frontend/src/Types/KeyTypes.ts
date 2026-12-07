@@ -8,8 +8,8 @@ export type KeyStatus = 'active' | 'revoked';
 
 export interface KeyUsageSummary {
     requests: number;
-    promptTokens: number;
-    completionTokens: number;
+    prompt_tokens: number;
+    completion_tokens: number;
     errors: number;
 }
 
@@ -17,26 +17,29 @@ export interface KeyUsageSummary {
 export interface ApiKeyEntry {
     id: string;
     name: string;
-    tenantId: string;
+    tenant_id: string;
     role: KeyRole;
     status: KeyStatus;
     /** Display-only prefix, e.g. `sk-mimir-AbCd…`. */
-    displayPrefix: string;
+    display_prefix: string;
     /** True for keys from config `keys[]` — read-only, cannot be revoked via API. */
     pinned: boolean;
-    createdAt: string;
-    revokedAt?: string | null;
-    lastUsedAt?: string | null;
-    expiresAt?: string | null;
+    created_at: string;
+    revoked_at?: string | null;
+    last_used_at?: string | null;
+    expires_at?: string | null;
+    /** Chat requests of this key running right now. */
+    inflight_requests?: number;
+    /** Per-key usage totals (8.34.4). */
     usage?: KeyUsageSummary;
 }
 
 /** `POST /v1/admin/keys` body. */
 export interface CreateKeyRequest {
     name: string;
-    tenantId?: string;
+    tenant_id?: string;
     role?: KeyRole;
-    expiresAt?: string;
+    expires_at?: string;
 }
 
 /** `POST /v1/admin/keys` answer — the only time the plaintext secret is returned. */
@@ -50,20 +53,27 @@ export interface UpdateKeyRequest {
     name?: string;
     status?: KeyStatus;
     /** With `status: 'revoked'`: also cancel the key's in-flight requests (admin checkbox). */
-    abortInFlight?: boolean;
-    expiresAt?: string | null;
+    abort_in_flight?: boolean;
+    expires_at?: string | null;
+}
+
+/** `PATCH /v1/admin/keys/{id}` answer. */
+export interface UpdateKeyResponse {
+    key: ApiKeyEntry;
+    /** Requests stopped by `abort_in_flight`. */
+    aborted_requests: number;
 }
 
 export interface KeyUsageBucket {
     hour: string;
-    promptTokens: number;
-    completionTokens: number;
+    prompt_tokens: number;
+    completion_tokens: number;
     requests: number;
 }
 
 /** `GET /v1/admin/keys/{id}/usage`. */
 export interface KeyUsageResponse {
-    keyId: string;
+    key_id: string;
     total: KeyUsageSummary;
     /** Hourly buckets, oldest first. */
     buckets: KeyUsageBucket[];
