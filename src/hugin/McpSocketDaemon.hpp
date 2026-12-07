@@ -26,7 +26,8 @@ class ForwardTools;
  * Idle release: Hugin starts empty and loads (attaches) its engine lazily on
  * the first forward tool call. After `idleReleaseSeconds` without a call the
  * daemon drops every engine again (ForwardTools::releaseEngines), so the
- * working set beside serving only exists while someone is tracing.
+ * working set beside serving only exists while someone is tracing. Status
+ * polls (engine_status, ping, tools/list) do not count as use.
  *
  * Registers two tools on the server:
  *  - engine_status    resident?, target, attach socket, idle timings, calls
@@ -59,6 +60,8 @@ private:
     void registerTools();
     void serveClient(int fd, const std::function<bool()>& stopRequested);
     void maybeRelease();
+    /// engine_status / ping / tools/list / initialize: no activity.
+    [[nodiscard]] static bool isStatusCall(const std::string& line);
     [[nodiscard]] bool writeLine(int fd, const std::string& line) const;
 
     McpServer&        _server;

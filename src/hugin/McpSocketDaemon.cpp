@@ -142,13 +142,20 @@ void McpSocketDaemon::serveClient(int fd, const std::function<bool()>& stopReque
             if (line.find_first_not_of(" \t\r") == std::string::npos) {
                 continue;
             }
-            const auto resp = _server.handleLine(line);
-            ++_calls;
-            _lastCall = Clock::now();
+            // Status polls (the admin UI asks every few seconds) must not
+            // keep the engines resident: only other calls count as use.
+            const bool activity = !isStatusCall(line);
+            const auto resp     = _server.handleLine(line);
+            if (activity) {
+                ++_calls;
+                _lastCall = Clock::now();
+            }
             if (resp && !writeLine(fd, *resp)) {
                 return;
             }
-            _lastCall = Clock::now();   // idle counts from the end of a (long) call
+            if (activity) {
+                _lastCall = Clock::now();   // idle counts from the end of a (long) call
+            }
         }
         if (buf.size() > _options.maxLineBytes) {
             std::cerr << "hugin: client line exceeds " << _options.maxLineBytes << " bytes, closing\n";
@@ -176,6 +183,21 @@ void McpSocketDaemon::serveClient(int fd, const std::function<bool()>& stopReque
         buf.append(chunk, static_cast<std::size_t>(got));
         lastData = Clock::now();
     }
+}
+
+bool McpSocketDaemon::isStatusCall(const std::string& line) {
+    const json msg = json::parse(line, nullptr, false);
+    if (!msg.is_object()) {
+        return false;
+    }
+    const std::string method = msg.value("method", std::string{});
+    if (method == "ping" || method == "tools/list" || method == "initialize") {
+        return true;
+    }
+    if (method != "tools/call" || !msg.contains("params") || !msg["params"].is_object()) {
+        return false;
+    }
+    return msg["params"].value("name", std::string{}) == "engine_status";
 }
 
 void McpSocketDaemon::maybeRelease() {

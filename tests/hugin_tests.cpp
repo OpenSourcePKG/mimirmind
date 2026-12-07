@@ -943,6 +943,17 @@ TEST(daemon_socket_serves_jsonrpc_and_status_tools) {
     EXPECT_TRUE(r2["result"]["isError"].get<bool>());   // no model: tool error, daemon keeps serving
     EXPECT_EQ(r3["id"].get<int>(), 3);
     EXPECT_TRUE(!r3["result"]["structuredContent"]["released"].get<bool>());
+
+    // trace + release_engines counted as use; the two status polls did not.
+    const std::string st2 = R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"engine_status"}})" "\n";
+    EXPECT_EQ(::send(fd, st2.data(), st2.size(), 0), static_cast<ssize_t>(st2.size()));
+    got.clear();
+    while (got.find('\n') == std::string::npos) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        got.append(buf, static_cast<std::size_t>(n));
+    }
+    EXPECT_EQ(json::parse(got.substr(0, got.find('\n')))["result"]["structuredContent"]["calls"].get<int>(), 2);
     ::close(fd);
 
     stop = true;
