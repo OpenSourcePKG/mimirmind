@@ -6,6 +6,7 @@ import {ColorScheme} from '../Ui/ColorScheme.js';
 import {Dom} from '../Ui/Dom.js';
 import type {TraceRequest} from '../Types/HuginTypes.js';
 import {Tab} from '../Ui/Tab.js';
+import {AnswerStepper} from './Net/AnswerStepper.js';
 import {HuginStatusLine} from './Net/HuginStatusLine.js';
 import {MeasurementsTable} from './Net/MeasurementsTable.js';
 
@@ -36,6 +37,7 @@ export class NetViewTab extends Tab {
     private readonly progress: HTMLElement = Dom.el('span', {class: 'muted'});
     private readonly canvas: HTMLElement = Dom.el('div', {class: 'net-canvas'});
     private readonly measures: HTMLElement = Dom.el('div', {class: 'net-measures'});
+    private readonly stepper: AnswerStepper;
     private view: NetView | null = null;
     private modelShape: Partial<NetModel> = {};
     private modelShown = false;
@@ -45,6 +47,22 @@ export class NetViewTab extends Tab {
         super();
         this.prompt.value = 'The capital of France is';
         this.traceBtn = Dom.button('Trace', 'primary', () => void this.trace());
+        this.stepper = new AnswerStepper({
+            trace: (req) => this.hugin.trace(req),
+            show: (out) => {
+                this.showTrace(out);
+                this.clearError();
+            },
+            setBusy: (busy, message) => {
+                this.traceBtn.disabled = busy || this.stepper.isBusy();
+                this.progress.textContent = message;
+
+                if (!busy) {
+                    void this.loadStatus().catch(() => undefined);
+                }
+            },
+            error: (err) => this.showError(err)
+        });
 
         const file: HTMLInputElement = Dom.el('input', {type: 'file', accept: 'application/json,.json', hidden: true});
         const load = Dom.button('Load trace JSON…', 'secondary', () => file.click());
@@ -80,7 +98,7 @@ export class NetViewTab extends Tab {
                 Dom.el('label', {}, Dom.el('span', {}, 'Token'), this.position),
                 Dom.el('label', {class: 'net-chat'}, this.chat, Dom.el('span', {}, 'As chat')),
                 this.traceBtn, load, file, this.progress),
-            tools, this.canvas, this.measures);
+            this.stepper.element, tools, this.canvas, this.measures);
         this.measures.replaceChildren(MeasurementsTable.render(null, []));
         ColorScheme.watch((scheme) => this.view?.setTheme(scheme));
     }
@@ -120,7 +138,7 @@ export class NetViewTab extends Tab {
     private async trace(): Promise<void> {
         const text = this.prompt.value.trim();
 
-        if (text === '' || this.running) {
+        if (text === '' || this.running || this.stepper.isBusy()) {
             return;
         }
 
@@ -145,6 +163,7 @@ export class NetViewTab extends Tab {
             const out = await this.hugin.trace(req);
 
             this.showTrace(out);
+            this.stepper.start(out);
             this.clearError();
             this.progress.textContent = `Traced in ${((performance.now() - started) / 1000).toFixed(1)} s`;
         } catch (err) {
@@ -161,6 +180,7 @@ export class NetViewTab extends Tab {
     private async loadFile(f: File): Promise<void> {
         try {
             this.showTrace(JSON.parse(await f.text()) as HuginOutputs);
+            this.stepper.reset();
             this.progress.textContent = `Loaded ${f.name}`;
             this.clearError();
         } catch (err) {

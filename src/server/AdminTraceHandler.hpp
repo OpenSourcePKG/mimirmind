@@ -32,6 +32,8 @@ public:
         const std::string& tool, const nlohmann::json& args)>;
 
     static constexpr std::size_t kMaxTextChars = 4000;
+    /// Longest token-id input (prompt + stepped answer).
+    static constexpr std::size_t kMaxTokens = 8192;
 
     /// `configured` false → every call answers "not configured".
     AdminTraceHandler(bool configured, std::string socketPath, Call call);

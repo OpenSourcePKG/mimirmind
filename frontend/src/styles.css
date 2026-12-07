@@ -335,3 +335,19 @@ label.checkbox > span:first-child, .log-follow > span, .net-chat > span { font-s
 .log-stdout { opacity: 0.9; }
 .log-marker { color: var(--muted); font-style: italic; }
 .net-form .net-chat { flex-direction: row; align-items: center; gap: 4px; }
+
+/* Net view: step-by-step answer */
+.answer { margin: 4px 0 12px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+.answer-head { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
+.answer-head h3 { margin: 0; font-size: 15px; }
+.answer-hint { font-size: 12.5px; flex: 1 1 260px; }
+.answer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.answer-run { flex-direction: row; align-items: center; gap: 6px; }
+.answer-run > span { font-size: 12.5px; color: var(--muted); font-weight: 400; }
+.answer-text { margin: 10px 0 8px; padding: 10px 12px; background: var(--surface-2); border-radius: var(--radius-sm); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.55; min-height: 2.6em; }
+.answer-end { display: inline-block; margin-left: 8px; padding: 0 8px; border-radius: 999px; font-size: 11.5px; color: var(--ok); background: var(--ok-soft); vertical-align: middle; }
+.answer-chips { display: flex; flex-wrap: wrap; gap: 4px; max-height: 140px; overflow-y: auto; }
+.answer-chip { gap: 5px; padding: 2px 7px; font: 12px/1.4 var(--mono); border-radius: 6px; border-color: transparent; background: color-mix(in srgb, var(--accent) calc(var(--p, 0) * 22%), var(--surface-2)); }
+.answer-chip .chip-prob { color: var(--muted); font-size: 10.5px; }
+.answer-chip.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.answer-chip.stop { color: var(--ok); }

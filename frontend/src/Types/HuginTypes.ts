@@ -25,7 +25,9 @@ export interface HuginStatus {
 
 /** `POST /v1/admin/trace` body. */
 export interface TraceRequest {
-    text: string;
+    /** Prompt text; or `tokens` (token ids) for the step-by-step answer. */
+    text?: string;
+    tokens?: number[];
     /** Token index; negative counts from the end (default: last token). */
     position?: number;
     top_k?: number;

@@ -80,10 +80,16 @@ std::vector<double> logProbs(const Engine& e, std::vector<float> logits) {
 }
 
 json topJson(const Engine& e, const std::vector<double>& logp, std::size_t k) {
+    // `stop`: EOS or the chat template's end-of-turn — a generation would end
+    // here (Net view's step-by-step answer stops on it).
+    std::vector<std::int32_t> stops = model::ChatTemplate::stopIds(
+        model::ChatTemplate::detectFromArch(e.config().architecture), e.tokenizer());
+    stops.push_back(e.tokenizer().eosId());
     json out = json::array();
     for (const std::int32_t id : LogitMath::topK(logp, k)) {
         out.push_back({{"id", id}, {"piece", piece(e, id)},
-                       {"prob", std::exp(logp[static_cast<std::size_t>(id)])}});
+                       {"prob", std::exp(logp[static_cast<std::size_t>(id)])},
+                       {"stop", std::find(stops.begin(), stops.end(), id) != stops.end()}});
     }
     return out;
 }

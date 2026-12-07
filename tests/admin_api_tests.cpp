@@ -657,6 +657,15 @@ TEST(trace_handler_validates_and_forwards) {
     EXPECT_EQ(h.trace(R"({"text":"a","chat":"yes"})").status, 400);
     EXPECT_EQ(h.trace(R"({"text":"Hi","chat":true})").status, 200);
     EXPECT_TRUE(lastArgs["chat"].get<bool>());
+    // token-id input for the step-by-step answer
+    EXPECT_EQ(h.trace(R"({"tokens":[1,2,3]})").status, 200);
+    EXPECT_TRUE(!lastArgs.contains("text"));
+    EXPECT_EQ(lastArgs["tokens"].size(), 3u);
+    EXPECT_TRUE(!h.trace(R"({"tokens":[1,2,3]})").body.contains("prompt"));
+    EXPECT_EQ(h.trace(R"({"tokens":[]})").status, 400);
+    EXPECT_EQ(h.trace(R"({"tokens":[1,-2]})").status, 400);
+    EXPECT_EQ(h.trace(R"({"tokens":["a"]})").status, 400);
+    EXPECT_EQ(h.trace(nlohmann::json{{"tokens", std::vector<int>(9000, 1)}}.dump()).status, 400);
 }
 
 TEST(trace_handler_maps_errors_and_status) {

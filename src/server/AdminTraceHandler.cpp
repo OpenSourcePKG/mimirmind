@@ -49,15 +49,34 @@ AdminResponse AdminTraceHandler::trace(const std::string& body) {
     if (!in.is_object()) {
         return AdminKeyHandler::error(400, "invalid_request_error", "body must be a JSON object");
     }
-    if (!in.contains("text") || !in["text"].is_string() || in["text"].get<std::string>().empty()) {
+    // Either text, or token ids (Net view's step-by-step answer: the previous
+    // step's input ids plus the token it predicted).
+    const bool hasTokens = in.contains("tokens");
+    if (hasTokens) {
+        const auto& t = in["tokens"];
+        if (!t.is_array() || t.empty() || t.size() > kMaxTokens) {
+            return AdminKeyHandler::error(400, "invalid_request_error",
+                                          "tokens must be 1.." + std::to_string(kMaxTokens) + " token ids", "tokens");
+        }
+        for (const auto& v : t) {
+            if (!v.is_number_integer() || v.get<std::int64_t>() < 0 || v.get<std::int64_t>() > 0x7fffffff) {
+                return AdminKeyHandler::error(400, "invalid_request_error", "tokens must be token ids", "tokens");
+            }
+        }
+    } else if (!in.contains("text") || !in["text"].is_string() || in["text"].get<std::string>().empty()) {
         return AdminKeyHandler::error(400, "invalid_request_error", "text is required", "text");
     }
-    const auto text = in["text"].get<std::string>();
+    const auto text = in.contains("text") && in["text"].is_string() ? in["text"].get<std::string>() : std::string{};
     if (text.size() > kMaxTextChars) {
         return AdminKeyHandler::error(400, "invalid_request_error",
                                       "text is limited to " + std::to_string(kMaxTextChars) + " bytes", "text");
     }
-    json args{{"text", text}, {"values", true}, {"attention", true}};
+    json args{{"values", true}, {"attention", true}};
+    if (hasTokens) {
+        args["tokens"] = in["tokens"];
+    } else {
+        args["text"] = text;
+    }
     if (in.contains("position")) {
         if (!in["position"].is_number_integer()) {
             return AdminKeyHandler::error(400, "invalid_request_error", "position must be an integer", "position");
@@ -91,7 +110,7 @@ AdminResponse AdminTraceHandler::trace(const std::string& body) {
         return fromError(r.error());
     }
     json out = std::move(*r);
-    if (out.is_object() && !out.contains("prompt")) {
+    if (out.is_object() && !out.contains("prompt") && !text.empty()) {
         out["prompt"] = text;
     }
     return {200, std::move(out)};

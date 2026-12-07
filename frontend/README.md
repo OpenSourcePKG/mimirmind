@@ -82,6 +82,13 @@ JSON file (drop it on the view).
 the model's answer instead of a plain continuation of the text. A trace is
 always a single forward pass: it explains one next token.
 
+"Next token" / "Run" step the answer: each step traces the previous
+input's token ids plus the token it predicted (greedy), via `tokens` on
+`POST /v1/admin/trace`, until a stop token (EOS / end of turn, flagged
+`stop` by Hugin) or the run length. Click a token to show the trace that
+produced it; only the 12 newest traces stay in the browser, older ones are
+re-traced on click.
+
 ## Live logs
 
 The Logs tab follows `GET /v1/admin/logs?source=engine|hugin&after=<seq>`
