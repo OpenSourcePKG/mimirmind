@@ -1,0 +1,20 @@
+{
+  "name": "mimirmind_admin",
+  "version": "0.1.0",
+  "description": "MimirMind admin UI — API keys, token usage, sessions, system load, memory (roadmap 8.34)",
+  "author": "Stefan Werfling",
+  "license": "Apache-2.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  }
+}
