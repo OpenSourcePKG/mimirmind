@@ -24,6 +24,7 @@
 #include "server/AdminTraceHandler.hpp"
 #include "server/HuginClient.hpp"
 #include "server/ModelArchitectureJson.hpp"
+#include "server/ModelSettingsJson.hpp"
 #include "server/SystemTimeseries.hpp"
 #include "server/RequestAbort.hpp"
 
@@ -773,6 +774,48 @@ TEST(model_architecture_json_block_kinds) {
     EXPECT_EQ(j["block_kinds"][2].get<std::string>(), std::string{"full"});   // pattern shorter than blocks
 }
 
+
+TEST(model_settings_json_shapes_snapshot_and_hides_secrets) {
+    srv::ModelSettingsJson::Inputs in;
+    in.id = "kolibri1";
+    in.config.architecture = "kolibri1";
+    in.config.contextLength = 262144;
+    in.config.toolCallParser = "";
+    in.backend = "kolibri1";
+    in.maxContextTokens = 32768;
+    in.engineKvDtype = "f32";
+    srv::ModelSettingsJson::Serving sv;
+    sv.slab = true; sv.maxBatch = 16; sv.maxContext = 32768; sv.kvDtype = "fp16";
+    sv.kvBytesPerToken = 102400;
+    in.serving = sv;
+    in.env = {{"MIMIRMIND_CUBLAS", "1"}};
+    auto j = srv::ModelSettingsJson::build(in);
+    EXPECT_EQ(j["context"]["engine_max_tokens"].get<int>(), 32768);
+    EXPECT_EQ(j["context"]["trained_tokens"].get<int>(), 262144);
+    EXPECT_EQ(j["serving"]["substrate"].get<std::string>(), std::string{"slab"});
+    EXPECT_EQ(j["serving"]["kv_dtype"].get<std::string>(), std::string{"fp16"});
+    EXPECT_FALSE(j["serving"].contains("kv_block_size"));
+    EXPECT_EQ(j["chat"]["tool_call_parser"].get<std::string>(), std::string{"auto"});
+    EXPECT_TRUE(j["chat"]["template_uses_think"].is_null());
+    EXPECT_EQ(j["env"][0]["name"].get<std::string>(), std::string{"MIMIRMIND_CUBLAS"});
+    in.serving.reset();
+    j = srv::ModelSettingsJson::build(in);
+    EXPECT_TRUE(j["serving"].is_null());
+
+    EXPECT_TRUE(srv::ModelSettingsJson::looksSecret("MIMIRMIND_API_KEY"));
+    EXPECT_TRUE(srv::ModelSettingsJson::looksSecret("MIMIRMIND_hf_token"));
+    EXPECT_TRUE(srv::ModelSettingsJson::looksSecret("MIMIRMIND_ADMIN_PASSWORD"));
+    EXPECT_FALSE(srv::ModelSettingsJson::looksSecret("MIMIRMIND_SLAB_KV_FP16"));
+    ::setenv("MIMIRMIND_TEST_SECRET_X", "s", 1);
+    ::setenv("MIMIRMIND_TEST_FLAG_X", "7", 1);
+    bool sawFlag = false, sawSecret = false;
+    for (const auto& [k, v] : srv::ModelSettingsJson::collectEnvFlags()) {
+        if (k == "MIMIRMIND_TEST_FLAG_X" && v == "7") sawFlag = true;
+        if (k == "MIMIRMIND_TEST_SECRET_X") sawSecret = true;
+    }
+    EXPECT_TRUE(sawFlag);
+    EXPECT_FALSE(sawSecret);
+}
 
 TEST(log_ring_tail_follow_and_truncation) {
     namespace lg = mimirmind::core::log;

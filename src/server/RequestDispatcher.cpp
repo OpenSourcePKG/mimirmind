@@ -5,6 +5,8 @@
 
 #include "runtime/spec/Drafter.hpp"
 #include "runtime/InferenceEngine.hpp"
+#include "runtime/arch/ArchBackend.hpp"
+#include "runtime/engine/ServingSession.hpp"
 #include "core/log/Log.hpp"
 
 #include <nlohmann/json.hpp>
@@ -129,6 +131,61 @@ std::optional<model::LlmConfig> RequestDispatcher::residentConfig(const std::str
         }
     }
     return std::nullopt;
+}
+
+namespace {
+
+const char* kvDtypeName(runtime::KvDtype d) noexcept {
+    switch (d) {
+        case runtime::KvDtype::F32:      return "f32";
+        case runtime::KvDtype::FP16:     return "fp16";
+        case runtime::KvDtype::Q8_0:     return "q8_0";
+        case runtime::KvDtype::FP8_E4M3: return "fp8_e4m3";
+    }
+    return "unknown";
+}
+
+} // namespace
+
+std::optional<ModelSettingsJson::Inputs> RequestDispatcher::residentSettings(const std::string& id) const {
+    const runtime::InferenceEngine* eng = nullptr;
+    if (id == _defaultId) {
+        eng = _defaultEngine;
+    } else {
+        for (const auto& h : _extraHandles) {
+            if (h.id == id) eng = h.engine;
+        }
+    }
+    if (eng == nullptr) return std::nullopt;
+
+    // Load-time-fixed values only (config, caps, dtypes) plus the block
+    // counters the memory view reads too — no generate lock needed.
+    ModelSettingsJson::Inputs in;
+    in.id               = id;
+    in.config           = eng->config();
+    in.backend          = eng->backend() != nullptr ? eng->backend()->name() : "";
+    in.maxContextTokens = eng->maxContextTokens();
+    in.engineKvDtype    = kvDtypeName(eng->kvDtype());
+    in.servingClass     = eng->servingClassEnabled();
+    if (const auto* s = eng->servingOrNull(); s != nullptr && s->maxBatch() > 0) {
+        ModelSettingsJson::Serving sv;
+        sv.slab            = s->slabSubstrate();
+        sv.maxBatch        = s->maxBatch();
+        sv.maxContext      = s->maxContext();
+        sv.prefillChunk    = s->prefillChunkSize();
+        sv.prefillMaxRows  = s->prefillMaxRows();
+        sv.kvDtype         = kvDtypeName(s->servingKvDtype());
+        sv.kvBytesPerToken = s->servingKvBytesPerToken();
+        sv.sharedKvPool    = s->sharedKvPool();
+        sv.crossSlot       = s->crossSlotEnabled();
+        const auto b       = s->kvBlocks();
+        sv.kvBlockSize     = b.blockSize;
+        sv.kvUsableBlocks  = b.usableBlocks;
+        sv.kvFreeBlocks    = b.freeBlocks;
+        in.serving         = sv;
+    }
+    in.env = ModelSettingsJson::collectEnvFlags();
+    return in;
 }
 
 std::vector<ResidentModelMemory> RequestDispatcher::residentModelsMemory() const {

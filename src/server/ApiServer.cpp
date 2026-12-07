@@ -17,6 +17,7 @@
 #include "server/AdminTraceHandler.hpp"
 #include "server/HuginClient.hpp"
 #include "server/ModelArchitectureJson.hpp"
+#include "server/ModelSettingsJson.hpp"
 #include "server/IsoTime.hpp"
 
 #include "server/ApiHelpers.hpp"
@@ -675,6 +676,20 @@ struct ApiServer::Impl {
                        }
                        res.set_header("Cache-Control", "no-store");
                        sendJson(res, 200, ModelArchitectureJson::build(id, *cfg));
+                   });
+        // 8.34.14 — effective settings of a resident chat model.
+        server->Get(R"(/v1/admin/models/([A-Za-z0-9._:\-]{1,128})/settings)",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       const auto id = req.matches[1].str();
+                       const auto in = dispatcher.residentSettings(id);
+                       if (!in) {
+                           sendError(res, 404, "not_found_error",
+                                     "no resident chat model '" + id + "'");
+                           return;
+                       }
+                       res.set_header("Cache-Control", "no-store");
+                       sendJson(res, 200, ModelSettingsJson::build(*in));
                    });
         // 8.34.11 — Net view: Hugin daemon status + one-prompt trace.
         server->Get("/v1/admin/hugin",

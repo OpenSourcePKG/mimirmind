@@ -287,6 +287,13 @@ label.checkbox > span:first-child, .log-follow > span, .net-chat > span { font-s
 .net-measures { margin-top: 12px; max-width: 640px; }
 .net-notes { margin: 8px 0 0; padding-left: 18px; }
 .arch-panel { margin-top: 16px; }
+.row-actions { display: inline-flex; gap: 6px; }
+.set-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; align-items: start; }
+.set-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 8px 0 0; font-size: 13px; }
+.set-list dt { color: var(--muted); }
+.set-list dd { margin: 0; overflow-wrap: anywhere; }
+.set-list code { font-size: 12px; }
+.set-note { margin: 10px 0 0; font-size: 12px; }
 .arch-header h3 { margin: 0 auto 0 0; font-size: 15px; }
 .arch-header { margin-bottom: 8px; }
 .today { margin: 16px 0; padding: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }

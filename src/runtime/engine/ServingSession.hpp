@@ -162,6 +162,8 @@ public:
     /// 5.34.35 — see InferenceEngine::servingKvBytesPerToken /
     /// releaseServingSlotKv. Only the L0 slab path supports them today.
     [[nodiscard]] std::size_t servingKvBytesPerToken() const noexcept;
+    /// 8.34.14: dtype of the serving KV substrate (slab or paged pool).
+    [[nodiscard]] KvDtype servingKvDtype() const noexcept;
     bool        releaseServingSlotKv(std::size_t slot);
 
     /// 5.21.29 — see InferenceEngine::servingSharedKv and friends.

@@ -2637,6 +2637,11 @@ std::size_t ServingSession::servingKvBytesPerToken() const noexcept {
                                                     : 0;
 }
 
+KvDtype ServingSession::servingKvDtype() const noexcept {
+    return (_l0 != nullptr && _l0->slab != nullptr) ? _l0->slab->dtype()
+                                                    : servingKvDtypeFor(_e);
+}
+
 bool ServingSession::sharedKvPool() const noexcept {
     return _state != nullptr && _state->blocks != nullptr && _state->blocks->shared();
 }

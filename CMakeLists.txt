@@ -1596,6 +1596,7 @@ add_library(mimirmind_engine OBJECT
     src/server/AdminTraceHandler.cpp
     src/server/HuginClient.cpp
     src/server/ModelArchitectureJson.cpp
+    src/server/ModelSettingsJson.cpp
     src/server/ChatResponseBuilder.cpp
     src/server/ToolCallExtractor.cpp
     src/server/ToolCallSalvage.cpp
@@ -2117,6 +2118,7 @@ add_executable(admin_api_tests
     src/server/AdminTraceHandler.cpp
     src/server/HuginClient.cpp
     src/server/ModelArchitectureJson.cpp
+    src/server/ModelSettingsJson.cpp
 )
 
 target_include_directories(admin_api_tests PRIVATE tests)

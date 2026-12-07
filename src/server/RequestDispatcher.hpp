@@ -5,6 +5,7 @@
 
 #include "server/ApiServer.hpp"
 #include "server/ModelProvider.hpp"
+#include "server/ModelSettingsJson.hpp"
 
 #include "runtime/spec/SpeculativeDecoder.hpp"
 
@@ -117,6 +118,10 @@ public:
     /// co-resident extra) by id; nullopt for unknown ids and pool slots.
     /// The config is fixed after load, so the copy needs no lock.
     [[nodiscard]] std::optional<model::LlmConfig> residentConfig(const std::string& id) const;
+
+    /// 8.34.14 — effective settings snapshot of an eagerly loaded chat model
+    /// (see ModelSettingsJson); nullopt for unknown ids and pool slots.
+    [[nodiscard]] std::optional<ModelSettingsJson::Inputs> residentSettings(const std::string& id) const;
 
     /// True when a per-request model provider is installed (M-Munin.3 pool
     /// mode). The default engine can still be eager alongside the pool.

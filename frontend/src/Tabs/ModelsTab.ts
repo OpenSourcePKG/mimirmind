@@ -4,11 +4,13 @@ import {Dom} from '../Ui/Dom.js';
 import {Format} from '../Ui/Format.js';
 import {Tab} from '../Ui/Tab.js';
 import {ArchitecturePanel} from './Models/ArchitecturePanel.js';
+import {SettingsPanel} from './Models/SettingsPanel.js';
 
 /**
  * Which models the engine serves and which are loaded right now (8.34.10):
  * task, default flag, context size, weights + KV memory, running requests.
- * Loaded chat models open their architecture as a jsNGraph ModelView (8.34.12).
+ * Loaded chat models open their architecture as a jsNGraph ModelView (8.34.12)
+ * and their effective settings (8.34.14).
  */
 export class ModelsTab extends Tab {
 
@@ -18,11 +20,13 @@ export class ModelsTab extends Tab {
 
     private readonly list: HTMLElement = Dom.el('div', {});
     private readonly arch: ArchitecturePanel;
+    private readonly settings: SettingsPanel;
 
     public constructor(private readonly models: ModelService) {
         super();
         this.arch = new ArchitecturePanel(models);
-        this.body.append(this.list, this.arch.element);
+        this.settings = new SettingsPanel(models);
+        this.body.append(this.list, this.settings.element, this.arch.element);
     }
 
     protected async load(): Promise<void> {
@@ -45,8 +49,11 @@ export class ModelsTab extends Tab {
                     m.task === 'chat' ? Format.int(m.running_requests) : '—',
                     m.task === 'chat' ? Format.int(m.requests_since_boot) : '—',
                     m.task === 'chat' && m.loaded
-                        ? Dom.button(this.arch.currentId === m.id ? 'Shown' : 'Architecture', 'secondary',
-                            () => void this.arch.open(m.id, m.title))
+                        ? Dom.el('span', {class: 'row-actions'},
+                            Dom.button(this.settings.currentId === m.id ? 'Shown' : 'Settings', 'secondary',
+                                () => void this.settings.open(m.id, m.title)),
+                            Dom.button(this.arch.currentId === m.id ? 'Shown' : 'Architecture', 'secondary',
+                                () => void this.arch.open(m.id, m.title)))
                         : ''
                 ])));
     }
