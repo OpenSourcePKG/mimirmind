@@ -3,6 +3,13 @@
 Post-deploy performance entries. Newest first. Box = Spark GB10 (xd-ki-pkg1),
 model qwen3.6-35B-A3B-NVFP4 unless noted.
 
+## 2026-12-07 — 8.34.11/12 Net view + Hugin daemon DEPLOYED on GB10 prod (bin 1f780545, 22:31)
+
+Rollback: `build-cudnn/mimirmind.prodbak_83412` (f96053d8) / `.prodbak_83411` (e6657b43), `admin.prodbak_83411`,
+`config.serve.json.prodbak_83411`, `docker stop mimirmind-hugin`. Server/admin code only, serving paths untouched:
+`/v1/models` byte-identical, needle/followup/tool ok (also while a trace ran), admin live test 34/34, illegal 0.
+Hugin daemon idle 119 MiB; attached ~4 GiB MemAvailable, given back after the idle release.
+
 ## 2026-12-07 — 8.34.10 models tab DEPLOYED on GB10 prod (bin e6657b43, 21:31)
 
 Rollback: `build-cudnn/mimirmind.prodbak_83410` (1afbde2d) + `build-cudnn/admin.prodbak_83410`.
