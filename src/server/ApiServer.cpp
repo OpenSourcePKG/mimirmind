@@ -672,12 +672,12 @@ struct ApiServer::Impl {
         // 8.34.11 — Net view: Hugin daemon status + one-prompt trace.
         server->Get("/v1/admin/hugin",
                    [this](const httplib::Request&, httplib::Response& res) {
-                       if (!requireAdmin(res)) return;
+                       if (!requireAuthenticatedAdmin(res)) return;
                        sendAdmin(res, adminTrace.status());
                    });
         server->Post("/v1/admin/trace",
                     [this](const httplib::Request& req, httplib::Response& res) {
-                        if (!requireAdmin(res)) return;
+                        if (!requireAuthenticatedAdmin(res)) return;
                         sendAdmin(res, adminTrace.trace(req.body));
                     });
         // 8.34.7 — system load history: ?window=<seconds 60..86400, default
@@ -888,6 +888,17 @@ struct ApiServer::Impl {
     static void sendAdmin(httplib::Response& res, const AdminResponse& r) {
         res.set_header("Cache-Control", "no-store");
         sendJson(res, r.status, r.body);
+    }
+
+    /// Like requireAdmin, but also refuses when auth is off: routes that
+    /// run the model outside serving (8.34.11 traces) are never open.
+    bool requireAuthenticatedAdmin(httplib::Response& res) {
+        if (!cfg.auth.enabled) {
+            sendError(res, 403, "forbidden",
+                      "this route needs server.auth enabled and an admin API key");
+            return false;
+        }
+        return requireAdmin(res);
     }
 
     bool requireAdmin(httplib::Response& res) {
