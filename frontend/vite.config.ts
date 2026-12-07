@@ -40,7 +40,15 @@ export default defineConfig(({command, mode}): UserConfig => {
             emptyOutDir: true,
             // Never ship sourcemaps — the engine serves this build to anyone
             // who can reach /admin/.
-            sourcemap: false
+            sourcemap: false,
+            rollupOptions: {
+                output: {
+                    // jsNGraph (8.34.11/12) in its own immutable chunk: it
+                    // changes far less often than the admin code.
+                    manualChunks: (id: string): string | undefined =>
+                        id.includes('/node_modules/jsngraph/') ? 'jsngraph' : undefined
+                }
+            }
         }
     };
 });

@@ -187,6 +187,10 @@ struct ServerConfig {
     /// Built admin frontend served under `/admin/` (8.34.8). Empty → no UI.
     std::string   adminUiDir{};
 
+    /// Hugin daemon socket for the admin Net view (8.34.11). Empty → off.
+    std::string   huginSocket{};
+    int           huginTimeoutSeconds{300};
+
     /// TCP port for the listener.
     std::uint16_t port{8080};
 

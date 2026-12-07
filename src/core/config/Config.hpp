@@ -177,8 +177,17 @@ struct MetricsSettings {
     std::string path{};
 };
 
-/// Admin web UI (8.34.8), served by the engine under `/admin/`.
-struct AdminUiSettings {
+/// Hugin daemon the admin Net view traces through (8.34.11, Hugin 7.2.7).
+struct AdminHuginSettings {
+    /// Unix socket of a `hugin --listen` daemon. Empty → no traces.
+    std::string socket{};
+    /// Per call; a first trace includes Hugin attaching to the weights.
+    int         timeoutSeconds{300};
+};
+
+/// Admin web UI (8.34.8), served by the engine under `/admin/`, and the
+/// backends only the admin UI uses.
+struct AdminSettings {
     /// Serve the UI. The static files hold no secrets; every API call they
     /// make still needs an admin login.
     bool        ui{true};
@@ -186,6 +195,7 @@ struct AdminUiSettings {
     /// existing of `/usr/local/share/mimirmind/admin`,
     /// `<binary-dir>/../share/mimirmind/admin`, `<binary-dir>/admin`.
     std::string uiDir{};
+    AdminHuginSettings hugin{};
 };
 
 struct ServerSettings {
@@ -194,7 +204,7 @@ struct ServerSettings {
     TlsSettings     tls{};
     AuthSettings    auth{};
     MetricsSettings metrics{};
-    AdminUiSettings admin{};
+    AdminSettings   admin{};
 };
 
 struct FeatureSettings {

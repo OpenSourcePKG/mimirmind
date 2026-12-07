@@ -5,11 +5,13 @@ import type {ApiKeyEntry} from '../Types/KeyTypes.js';
 import {Dom} from '../Ui/Dom.js';
 import {Format} from '../Ui/Format.js';
 import {JsonTree} from '../Ui/JsonTree.js';
-import {Sparkline} from '../Ui/Sparkline.js';
 import {Tab} from '../Ui/Tab.js';
+import {HourlyUsageChart} from './Usage/HourlyUsageChart.js';
+import {TodayClock} from './Usage/TodayClock.js';
 
 /**
- * Token counts per key (8.34.4) with an hourly chart for the selected key.
+ * Token counts per key (8.34.4), today's use of every key on a 24 h dial and
+ * an hourly bar chart for the selected key (jsNGraph DayClock / BarChart, 8.34.12).
  * Engines without the per-key routes fall back to the existing per-tenant
  * totals from `/v1/admin/tenants`.
  */
@@ -19,10 +21,14 @@ export class UsageTab extends Tab {
     public readonly title = 'Token Usage';
 
     private readonly keySelect: HTMLSelectElement = Dom.el('select', {});
-    private readonly chart: HTMLElement = Dom.el('div', {class: 'spark-grid'});
+    private readonly chart = new HourlyUsageChart();
+    private readonly today: TodayClock;
+    private readonly totals: HTMLElement = Dom.el('div', {});
+    private mounted = false;
 
     public constructor(private readonly keys: KeyService, private readonly system: SystemService) {
         super();
+        this.today = new TodayClock(keys);
         this.keySelect.addEventListener('change', () => void this.loadChart());
     }
 
@@ -42,16 +48,22 @@ export class UsageTab extends Tab {
         }
 
         this.fillKeySelect(list);
-        this.body.replaceChildren(
+
+        if (!this.mounted) {
+            this.body.replaceChildren(this.totals, this.today.element,
+                Dom.el('div', {class: 'usage-chart-header'}, Dom.el('label', {}, Dom.el('span', {}, 'Hourly for key'), this.keySelect)),
+                this.chart.element);
+            this.mounted = true;
+        }
+
+        this.totals.replaceChildren(
             Dom.table(['Key', 'Tenant', 'Requests', 'Prompt tokens', 'Completion tokens', 'Errors'],
                 list.map((k) => [
                     k.name, k.tenant_id,
                     Format.int(k.usage?.requests), Format.int(k.usage?.prompt_tokens),
                     Format.int(k.usage?.completion_tokens), Format.int(k.usage?.errors)
-                ])),
-            Dom.el('div', {class: 'usage-chart-header'}, Dom.el('label', {}, Dom.el('span', {}, 'Hourly for key'), this.keySelect)),
-            this.chart);
-        await this.loadChart();
+                ])));
+        await Promise.all([this.loadChart(), this.today.update(list)]);
     }
 
     private fillKeySelect(list: ApiKeyEntry[]): void {
@@ -67,26 +79,17 @@ export class UsageTab extends Tab {
     private async loadChart(): Promise<void> {
         const id = this.keySelect.value;
 
-        if (id === '') {
-            this.chart.replaceChildren();
+        this.chart.element.hidden = id === '';
 
-            return;
+        if (id !== '') {
+            this.chart.update(await this.keys.usage(id));
         }
-
-        const usage = await this.keys.usage(id);
-        const prompt = usage.buckets.map((b) => b.prompt_tokens);
-        const completion = usage.buckets.map((b) => b.completion_tokens);
-        const requests = usage.buckets.map((b) => b.requests);
-
-        this.chart.replaceChildren(
-            new Sparkline('Prompt tokens / h', Format.int).render(prompt),
-            new Sparkline('Completion tokens / h', Format.int).render(completion),
-            new Sparkline('Requests / h', Format.int).render(requests));
     }
 
     private async loadTenantFallback(): Promise<void> {
         const tenants = await this.system.tenants();
 
+        this.mounted = false;
         this.body.replaceChildren(
             Dom.el('p', {class: 'muted'}, 'Per-key usage is not available on this engine build — showing per-tenant totals.'),
             JsonTree.render(tenants));

@@ -1,6 +1,7 @@
 import {ApiClient} from '../Api/ApiClient.js';
 import {KeyService} from '../Api/KeyService.js';
 import {SessionService} from '../Api/SessionService.js';
+import {HuginService} from '../Api/HuginService.js';
 import {ModelService} from '../Api/ModelService.js';
 import {SystemService} from '../Api/SystemService.js';
 import {AuthService} from '../Auth/AuthService.js';
@@ -8,7 +9,9 @@ import {KeysTab} from '../Tabs/KeysTab.js';
 import {MemoryTab} from '../Tabs/MemoryTab.js';
 import {SessionsTab} from '../Tabs/SessionsTab.js';
 import {ModelsTab} from '../Tabs/ModelsTab.js';
+import {NetViewTab} from '../Tabs/NetViewTab.js';
 import {SystemTab} from '../Tabs/SystemTab.js';
+import {TopologyTab} from '../Tabs/TopologyTab.js';
 import {UsageTab} from '../Tabs/UsageTab.js';
 import type {AuthState} from '../Types/AuthTypes.js';
 import {Dom} from '../Ui/Dom.js';
@@ -28,6 +31,7 @@ export class AdminApp {
     private readonly sessions = new SessionService(this.api);
     private readonly system = new SystemService(this.api);
     private readonly models = new ModelService(this.api);
+    private readonly hugin = new HuginService(this.api);
 
     private readonly main: HTMLElement = Dom.byId('app');
     private readonly sessionLabel: HTMLElement = Dom.byId('session-label');
@@ -56,7 +60,9 @@ export class AdminApp {
             new KeysTab(this.keys),
             new UsageTab(this.keys, this.system),
             new SessionsTab(this.sessions),
+            new TopologyTab(this.models, this.sessions, this.system),
             new ModelsTab(this.models),
+            new NetViewTab(this.hugin, this.models),
             new SystemTab(this.system),
             new MemoryTab(this.system)
         ]);

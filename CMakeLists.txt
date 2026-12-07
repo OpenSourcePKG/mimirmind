@@ -1590,6 +1590,9 @@ add_library(mimirmind_engine OBJECT
     src/server/SystemSampleSource.cpp
     src/server/AdminLoginSessions.cpp
     src/server/AdminModelsView.cpp
+    src/server/AdminTraceHandler.cpp
+    src/server/HuginClient.cpp
+    src/server/ModelArchitectureJson.cpp
     src/server/ChatResponseBuilder.cpp
     src/server/ToolCallExtractor.cpp
     src/server/ToolCallSalvage.cpp
@@ -2107,6 +2110,9 @@ add_executable(admin_api_tests
     src/server/SystemTimeseries.cpp
     src/server/AdminLoginSessions.cpp
     src/server/AdminModelsView.cpp
+    src/server/AdminTraceHandler.cpp
+    src/server/HuginClient.cpp
+    src/server/ModelArchitectureJson.cpp
 )
 
 target_include_directories(admin_api_tests PRIVATE tests)

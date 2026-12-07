@@ -16,5 +16,8 @@
     "@types/node": "^22.10.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.7"
+  },
+  "dependencies": {
+    "jsngraph": "github:stefanwerfling/jsNGraph#4b0e840e6946c85aaf948ee8e7b505e3c7f40cf1"
   }
 }

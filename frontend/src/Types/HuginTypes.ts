@@ -1,0 +1,33 @@
+/** Hugin daemon + Net view contracts (roadmap 8.34.11, Hugin 7.2.7). */
+
+/** Hugin's `engine_status` tool. */
+export interface HuginDaemonStatus {
+    resident: boolean;
+    model: string;
+    attach_socket: string;
+    idle_seconds: number;
+    idle_release_seconds: number;
+    uptime_seconds: number;
+    calls: number;
+    releases: number;
+}
+
+/** `GET /v1/admin/hugin`. */
+export interface HuginStatus {
+    configured: boolean;
+    reachable: boolean;
+    /** A trace is running right now. */
+    busy: boolean;
+    socket?: string;
+    daemon?: HuginDaemonStatus;
+    error?: string;
+}
+
+/** `POST /v1/admin/trace` body. */
+export interface TraceRequest {
+    text: string;
+    /** Token index; negative counts from the end (default: last token). */
+    position?: number;
+    top_k?: number;
+    attention?: boolean;
+}

@@ -29,6 +29,8 @@
 # static dist/ goes into the runtime image (served by the engine at /admin/).
 # ============================================================================
 FROM node:22.12.0-alpine AS frontend
+# git: jsngraph is a pinned git dependency (built by its `prepare` script).
+RUN apk add --no-cache git
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund

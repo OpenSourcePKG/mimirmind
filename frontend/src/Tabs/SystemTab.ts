@@ -4,11 +4,12 @@ import type {SystemSample} from '../Types/SystemTypes.js';
 import {Dom} from '../Ui/Dom.js';
 import {Format} from '../Ui/Format.js';
 import {JsonTree} from '../Ui/JsonTree.js';
-import {Sparkline} from '../Ui/Sparkline.js';
 import {Tab} from '../Ui/Tab.js';
+import {TimeChartCard} from '../Ui/TimeChartCard.js';
 
 /**
- * System load: time-series charts from the sampler (8.34.7) plus the raw
+ * System load: jsNGraph time-series charts (8.34.12) of the sampler's history
+ * (8.34.7) — zoomable, hover shows every line at one moment — plus the raw
  * `/v1/system/status` block, which every engine build already provides.
  */
 export class SystemTab extends Tab {
@@ -19,7 +20,28 @@ export class SystemTab extends Tab {
 
     private static readonly windowSeconds = 3600;
 
-    private readonly charts: HTMLElement = Dom.el('div', {class: 'spark-grid'});
+    private readonly charts: HTMLElement = Dom.el('div', {class: 'ts-grid'});
+    private readonly cards: TimeChartCard<SystemSample>[] = [
+        new TimeChartCard<SystemSample>('Load %', [
+            {name: 'GPU', pick: (s) => s.gpu_util_pct},
+            {name: 'CPU', pick: (s) => s.cpu_load_pct}], Format.percent),
+        new TimeChartCard<SystemSample>('Throughput tok/s', [
+            {name: 'Decode', pick: (s) => s.decode_tok_s},
+            {name: 'Prefill', pick: (s) => s.prefill_tok_s}], (v) => v.toFixed(1)),
+        new TimeChartCard<SystemSample>('Memory', [
+            {name: 'Host RAM', pick: (s) => s.ram_used_bytes},
+            {name: 'VRAM', pick: (s) => s.vram_used_bytes}], Format.bytes),
+        new TimeChartCard<SystemSample>('Busy slots', [
+            {name: 'Busy', pick: (s) => s.slots_busy},
+            {name: 'Capacity', pick: (s) => s.slots_total}], Format.int),
+        new TimeChartCard<SystemSample>('GPU temperature °C', [
+            {name: 'Temperature', pick: (s) => s.gpu_temp_c}], (v) => `${v.toFixed(0)} °C`),
+        new TimeChartCard<SystemSample>('GPU power W', [
+            {name: 'Power', pick: (s) => s.gpu_power_w}], (v) => `${v.toFixed(0)} W`),
+        new TimeChartCard<SystemSample>('GPU clock MHz', [
+            {name: 'Clock', pick: (s) => s.gpu_clock_mhz}], (v) => `${v.toFixed(0)} MHz`)
+    ];
+    private chartsMounted = false;
     private readonly status: HTMLElement = Dom.el('details', {class: 'raw-status'});
 
     public constructor(private readonly system: SystemService) {
@@ -38,6 +60,7 @@ export class SystemTab extends Tab {
             samples = (await this.system.timeseries(SystemTab.windowSeconds)).samples;
         } catch (err) {
             if (err instanceof ApiError && err.notAvailable) {
+                this.chartsMounted = false;
                 this.charts.replaceChildren(Dom.el('p', {class: 'muted'},
                     'Load history is not available on this engine build (roadmap 8.34.7) — raw status below.'));
 
@@ -47,20 +70,12 @@ export class SystemTab extends Tab {
             throw err;
         }
 
-        const series = (pick: (s: SystemSample) => number | undefined): number[] =>
-            samples.map(pick).filter((v): v is number => v !== undefined);
+        if (!this.chartsMounted) {
+            this.charts.replaceChildren(...this.cards.map((c) => c.element));
+            this.chartsMounted = true;
+        }
 
-        this.charts.replaceChildren(
-            new Sparkline('GPU utilization', Format.percent, 100).render(series((s) => s.gpu_util_pct)),
-            new Sparkline('GPU temperature', (v) => `${v.toFixed(0)} °C`).render(series((s) => s.gpu_temp_c)),
-            new Sparkline('GPU power', (v) => `${v.toFixed(0)} W`).render(series((s) => s.gpu_power_w)),
-            new Sparkline('CPU load', Format.percent, 100).render(series((s) => s.cpu_load_pct)),
-            new Sparkline('Host RAM used', Format.bytes).render(series((s) => s.ram_used_bytes)),
-            new Sparkline('VRAM used', Format.bytes).render(series((s) => s.vram_used_bytes)),
-            new Sparkline('Busy slots', Format.int).render(series((s) => s.slots_busy)),
-            new Sparkline('GPU clock', (v) => `${v.toFixed(0)} MHz`).render(series((s) => s.gpu_clock_mhz)),
-            new Sparkline('Decode tok/s', (v) => v.toFixed(1)).render(series((s) => s.decode_tok_s)),
-            new Sparkline('Prefill tok/s', (v) => v.toFixed(0)).render(series((s) => s.prefill_tok_s)));
+        this.cards.forEach((c) => c.update(samples));
     }
 
     private async loadStatus(): Promise<void> {

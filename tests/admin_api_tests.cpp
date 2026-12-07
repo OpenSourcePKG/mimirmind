@@ -18,6 +18,9 @@
 #include "server/HostProbe.hpp"
 #include "server/AdminLoginSessions.hpp"
 #include "server/AdminModelsView.hpp"
+#include "server/AdminTraceHandler.hpp"
+#include "server/HuginClient.hpp"
+#include "server/ModelArchitectureJson.hpp"
 #include "server/SystemTimeseries.hpp"
 #include "server/RequestAbort.hpp"
 
@@ -28,6 +31,13 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
+#include <chrono>
+#include <cstring>
+#include <expected>
+
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include <unistd.h>
 
@@ -607,6 +617,143 @@ TEST(admin_models_view_joins_served_memory_activity) {
     EXPECT_FALSE(m[2]["default"].get<bool>());
     EXPECT_TRUE(m[3]["loaded"].get<bool>());          // transcribe: resident from boot
     EXPECT_TRUE(m[3]["weights_bytes"].is_null());
+}
+
+
+namespace {
+
+using HE = srv::HuginClient::Error;
+using HK = srv::HuginClient::ErrorKind;
+
+} // namespace
+
+TEST(trace_handler_validates_and_forwards) {
+    std::string    lastTool;
+    nlohmann::json lastArgs;
+    srv::AdminTraceHandler h{true, "/x.sock", [&](const std::string& t, const nlohmann::json& a)
+        -> std::expected<nlohmann::json, HE> {
+        lastTool = t;
+        lastArgs = a;
+        return nlohmann::json{{"model", {{"blocks", 2}}}};
+    }};
+    EXPECT_EQ(h.trace("nope").status, 400);
+    EXPECT_EQ(h.trace(R"({"text":""})").status, 400);
+    EXPECT_EQ(h.trace(R"({"text":"a","top_k":99})").status, 400);
+    EXPECT_EQ(h.trace(R"({"text":"a","position":"x"})").status, 400);
+    EXPECT_EQ(h.trace(nlohmann::json{{"text", std::string(5000, 'a')}}.dump()).status, 400);
+    const auto r = h.trace(R"({"text":"The capital of France is","position":-1,"top_k":3,"attention":false})");
+    EXPECT_EQ(r.status, 200);
+    EXPECT_EQ(lastTool, std::string{"trace"});
+    EXPECT_TRUE(lastArgs["values"].get<bool>());
+    EXPECT_TRUE(!lastArgs["attention"].get<bool>());
+    EXPECT_EQ(lastArgs["top_k"].get<int>(), 3);
+    EXPECT_EQ(lastArgs["position"].get<int>(), -1);
+    EXPECT_EQ(r.body["prompt"].get<std::string>(), std::string{"The capital of France is"});
+}
+
+TEST(trace_handler_maps_errors_and_status) {
+    HK next = HK::Busy;
+    srv::AdminTraceHandler h{true, "/x.sock", [&](const std::string&, const nlohmann::json&)
+        -> std::expected<nlohmann::json, HE> { return std::unexpected(HE{next, "m"}); }};
+    EXPECT_EQ(h.trace(R"({"text":"a"})").status, 409);
+    const auto busy = h.status();
+    EXPECT_TRUE(busy.body["reachable"].get<bool>() && busy.body["busy"].get<bool>());
+    next = HK::Unavailable;
+    EXPECT_EQ(h.trace(R"({"text":"a"})").status, 503);
+    const auto down = h.status();
+    EXPECT_TRUE(!down.body["reachable"].get<bool>());
+    EXPECT_EQ(down.body["error"].get<std::string>(), std::string{"m"});
+    next = HK::Tool;
+    const auto tool = h.trace(R"({"text":"a"})");
+    EXPECT_EQ(tool.status, 422);
+    EXPECT_EQ(tool.body["error"]["type"].get<std::string>(), std::string{"hugin_tool_error"});
+    next = HK::Timeout;
+    EXPECT_EQ(h.trace(R"({"text":"a"})").status, 504);
+
+    srv::AdminTraceHandler off{false, "", [](const std::string&, const nlohmann::json&)
+        -> std::expected<nlohmann::json, HE> { return nlohmann::json::object(); }};
+    EXPECT_TRUE(!off.status().body["configured"].get<bool>());
+    EXPECT_EQ(off.trace(R"({"text":"a"})").status, 503);
+}
+
+TEST(hugin_client_round_trip_over_unix_socket) {
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("mm_hugin_c_" + std::to_string(::getpid()) + ".sock")).string();
+    ::unlink(path.c_str());
+    const int lfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
+    EXPECT_EQ(::bind(lfd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)), 0);
+    EXPECT_EQ(::listen(lfd, 4), 0);
+    // Fake daemon: answers 3 connections — a result, a tool error, then silence.
+    std::thread daemon([lfd] {
+        for (int i = 0; i < 3; ++i) {
+            const int c = ::accept(lfd, nullptr, nullptr);
+            std::string in;
+            char        buf[4096];
+            while (in.find('\n') == std::string::npos) {
+                const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                in.append(buf, static_cast<std::size_t>(n));
+            }
+            const auto req = nlohmann::json::parse(in.substr(0, in.find('\n')));
+            nlohmann::json result;
+            if (i == 0) {
+                result = {{"content", nlohmann::json::array()}, {"isError", false},
+                          {"structuredContent", {{"tool", req["params"]["name"]},
+                                                 {"text", req["params"]["arguments"]["text"]}}}};
+            } else if (i == 1) {
+                result = {{"content", {{{"type", "text"}, {"text", "no model loaded"}}}}, {"isError", true}};
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+                ::close(c);
+                continue;
+            }
+            const std::string out =
+                nlohmann::json{{"jsonrpc", "2.0"}, {"id", req["id"]}, {"result", result}}.dump() + "\n";
+            ::send(c, out.data(), out.size(), MSG_NOSIGNAL);
+            ::close(c);
+        }
+    });
+    srv::HuginClient client{{.socketPath = path, .timeoutSeconds = 1}};
+    const auto ok = client.call("trace", {{"text", "hi"}});
+    EXPECT_TRUE(ok.has_value());
+    EXPECT_EQ((*ok)["tool"].get<std::string>(), std::string{"trace"});
+    EXPECT_EQ((*ok)["text"].get<std::string>(), std::string{"hi"});
+    const auto err = client.call("trace", {{"text", "hi"}});
+    EXPECT_TRUE(!err.has_value() && err.error().kind == HK::Tool);
+    EXPECT_EQ(err.error().message, std::string{"no model loaded"});
+    const auto slow = client.call("trace", {{"text", "hi"}});
+    EXPECT_TRUE(!slow.has_value() && slow.error().kind == HK::Timeout);
+    daemon.join();
+    ::close(lfd);
+    ::unlink(path.c_str());
+
+    srv::HuginClient none{{.socketPath = path}};
+    const auto down = none.call("engine_status", nlohmann::json::object());
+    EXPECT_TRUE(!down.has_value() && down.error().kind == HK::Unavailable);
+    srv::HuginClient unset{{}};
+    EXPECT_TRUE(unset.call("x", {}).error().kind == HK::NotConfigured);
+}
+
+
+TEST(model_architecture_json_block_kinds) {
+    mimirmind::model::LlmConfig c;
+    c.architecture = "qwen35moe"; c.blockCount = 4; c.embeddingLength = 2048; c.headCount = 16;
+    c.headCountKv = 2; c.expertCount = 256; c.expertUsedCount = 8;
+    c.recurrentLayerPattern = {true, true, true, false};
+    auto j = srv::ModelArchitectureJson::build("qwen3.6", c);
+    EXPECT_EQ(j["d_model"].get<int>(), 2048);
+    EXPECT_EQ(j["experts_per_token"].get<int>(), 8);
+    EXPECT_EQ(j["block_kinds"][0].get<std::string>(), std::string{"linear"});
+    EXPECT_EQ(j["block_kinds"][3].get<std::string>(), std::string{"full"});
+    c.recurrentLayerPattern.clear();
+    c.slidingWindowPattern = {true, false};
+    j = srv::ModelArchitectureJson::build("g", c);
+    EXPECT_EQ(j["block_kinds"][0].get<std::string>(), std::string{"sliding"});
+    EXPECT_EQ(j["block_kinds"][1].get<std::string>(), std::string{"global"});
+    EXPECT_EQ(j["block_kinds"][2].get<std::string>(), std::string{"full"});   // pattern shorter than blocks
 }
 
 int main() { return mm::test::run(); }

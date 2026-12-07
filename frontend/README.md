@@ -2,7 +2,16 @@
 
 Operator frontend for the engine's admin API (roadmap 8.34): API keys
 (create / block / delete), token usage per key, active sessions + session
-history (metadata only), system load and memory breakdown.
+history (metadata only), a live topology, served/loaded models with their
+architecture, the Net view of one prompt's run through the model, system
+load and memory breakdown.
+
+The graphics come from [jsNGraph](https://github.com/stefanwerfling/jsNGraph),
+a pinned git dependency (`package.json`; to update, change the commit and
+run `npm install`): `NetView` (Net view), `ModelView` (architecture in the
+Models tab), `NGraph` (Topology), `TimeSeriesChart` / `BarChart` (System
+load, Token usage) and `DayClock` (today's use per key). It ends up in its
+own `jsngraph-*.js` chunk.
 
 Vite + vanilla TypeScript, no framework. One class per file, folders by
 concern:
@@ -44,6 +53,27 @@ for the build in `server.admin.uiDir`, else in
 `/usr/local/share/mimirmind/admin` (where the Docker image puts it),
 `<binary-dir>/../share/mimirmind/admin` or `<binary-dir>/admin`.
 `server.admin.ui: false` turns the UI off.
+
+## Net view and Hugin
+
+The Net view does not run the model in the engine. The engine forwards
+`POST /v1/admin/trace` to a Hugin daemon (roadmap 7.2.7) on a Unix socket:
+
+```json
+"server": {"admin": {"hugin": {"socket": "/run/mimirmind/hugin.sock", "timeoutSeconds": 300}}}
+```
+
+```bash
+hugin --model <checkpoint> --attach <models[].sharedWeights socket> \
+      --listen /run/mimirmind/hugin.sock --idle-release-seconds 600
+```
+
+The daemon starts empty. The first trace attaches it to the serving
+engine's weight arena (no second copy, about 10 GiB working set), and
+after `--idle-release-seconds` without a call it drops that again. One
+trace runs at a time; a second one gets 409. Without the daemon the tab
+still draws the default chat model's shape and accepts a Hugin `trace`
+JSON file (drop it on the view).
 
 ## Security notes
 

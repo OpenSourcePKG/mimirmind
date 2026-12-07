@@ -113,6 +113,11 @@ public:
     /// Read-only: takes no generate lock.
     [[nodiscard]] std::vector<ResidentModelMemory> residentModelsMemory() const;
 
+    /// 8.34.12 — model config of an eagerly loaded chat model (default or
+    /// co-resident extra) by id; nullopt for unknown ids and pool slots.
+    /// The config is fixed after load, so the copy needs no lock.
+    [[nodiscard]] std::optional<model::LlmConfig> residentConfig(const std::string& id) const;
+
     /// True when a per-request model provider is installed (M-Munin.3 pool
     /// mode). The default engine can still be eager alongside the pool.
     [[nodiscard]] bool isPoolMode() const noexcept { return _provider != nullptr; }

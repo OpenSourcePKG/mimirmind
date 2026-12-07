@@ -416,12 +416,25 @@ ServerSettings parseServer(std::string_view      path,
     }
     if (j.contains("admin")) {
         const auto& aj = j["admin"];
-        checkKnownKeys(path, "server.admin", aj, {"ui", "uiDir"});
+        checkKnownKeys(path, "server.admin", aj, {"ui", "uiDir", "hugin"});
         if (const auto v = readOpt<bool>(path, "server.admin", aj, "ui"); v.has_value()) {
             s.admin.ui = *v;
         }
         if (const auto v = readOpt<std::string>(path, "server.admin", aj, "uiDir"); v.has_value()) {
             s.admin.uiDir = *v;
+        }
+        if (aj.contains("hugin")) {
+            const auto& hj = aj["hugin"];
+            checkKnownKeys(path, "server.admin.hugin", hj, {"socket", "timeoutSeconds"});
+            if (const auto v = readOpt<std::string>(path, "server.admin.hugin", hj, "socket"); v.has_value()) {
+                s.admin.hugin.socket = *v;
+            }
+            if (const auto v = readOpt<int>(path, "server.admin.hugin", hj, "timeoutSeconds"); v.has_value()) {
+                if (*v < 5 || *v > 3600) {
+                    throw std::runtime_error(std::string{path} + ": server.admin.hugin.timeoutSeconds must be 5..3600");
+                }
+                s.admin.hugin.timeoutSeconds = *v;
+            }
         }
     }
     return s;

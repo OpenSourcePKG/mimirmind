@@ -63,10 +63,12 @@ public:
     /// Public JSON shape of one key (no secret, no hash).
     [[nodiscard]] nlohmann::json keyJson(const core::security::ApiKey& key) const;
 
-private:
+    /// OpenAI-style error body; shared by the other admin handlers.
     [[nodiscard]] static AdminResponse error(int status, std::string_view type,
                                              std::string_view message,
                                              std::string_view param = {});
+
+private:
 
     std::shared_ptr<core::security::ApiKeyStore> _store;
     InflightKeyRegistry&                         _inflight;

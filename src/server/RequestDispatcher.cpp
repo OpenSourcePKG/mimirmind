@@ -119,6 +119,18 @@ std::vector<RequestDispatcher::ModelEntry> RequestDispatcher::listModels() const
     return out;
 }
 
+std::optional<model::LlmConfig> RequestDispatcher::residentConfig(const std::string& id) const {
+    if (id == _defaultId && _defaultEngine != nullptr) {
+        return _defaultEngine->config();
+    }
+    for (const auto& h : _extraHandles) {
+        if (h.id == id && h.engine != nullptr) {
+            return h.engine->config();
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<ResidentModelMemory> RequestDispatcher::residentModelsMemory() const {
     std::vector<ResidentModelMemory> out;
     // Eager anchor(s): the always-resident default engine + co-resident extras.

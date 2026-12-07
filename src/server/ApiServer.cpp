@@ -13,6 +13,9 @@
 #include "server/SystemTimeseries.hpp"
 #include "server/AdminLoginSessions.hpp"
 #include "server/AdminModelsView.hpp"
+#include "server/AdminTraceHandler.hpp"
+#include "server/HuginClient.hpp"
+#include "server/ModelArchitectureJson.hpp"
 #include "server/IsoTime.hpp"
 
 #include "server/ApiHelpers.hpp"
@@ -150,6 +153,9 @@ struct ApiServer::Impl {
     SystemTimeseries                      timeseries;
     // 8.34.5 — admin UI cookie sessions (in memory; restart logs out).
     AdminLoginSessions                    loginSessions;
+    // 8.34.11 — Net view traces via the Hugin daemon.
+    HuginClient                           hugin;
+    AdminTraceHandler                     adminTrace;
     // 8.34.10 — process start (models load before the server listens).
     std::int64_t                          startedAt{std::chrono::duration_cast<std::chrono::seconds>(
                                               std::chrono::system_clock::now().time_since_epoch()).count()};
@@ -206,6 +212,12 @@ struct ApiServer::Impl {
           timeseries{SystemSampleSource{requestTracker, cfg.batcher},
                      SystemTimeseries::Options{}},
           loginSessions{cfg.auth.store, AdminLoginSessions::Options{}},
+          hugin{HuginClient::Options{.socketPath     = cfg.huginSocket,
+                                     .timeoutSeconds = cfg.huginTimeoutSeconds}},
+          adminTrace{!cfg.huginSocket.empty(), cfg.huginSocket,
+                     [this](const std::string& tool, const nlohmann::json& args) {
+                         return hugin.call(tool, args);
+                     }},
           statusBuilder{engine, dispatcher, requestTracker, cfg.modelId},
           chatHandler{dispatcher, requestTracker, sessions, tenantMetrics, inflightKeys, cfg},
           rerankHandler{std::move(rerankers), cfg},
@@ -639,13 +651,37 @@ struct ApiServer::Impl {
                        sendAdmin(res, adminSessions.get(req.matches[1].str(),
                                                         requestTracker.buildStatusBlock()));
                    });
-        // 8.34.7 — system load history: ?window=<seconds 60..86400, default
-        // 900>&max_points=<1..2000, default 300> (buckets are averaged).
         server->Get("/v1/admin/models",
                    [this](const httplib::Request&, httplib::Response& res) {
                        if (!requireAdmin(res)) return;
                        handleAdminModels(res);
                    });
+        server->Get(R"(/v1/admin/models/([A-Za-z0-9._:\-]{1,128})/architecture)",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       const auto id  = req.matches[1].str();
+                       const auto cfg = dispatcher.residentConfig(id);
+                       if (!cfg) {
+                           sendError(res, 404, "not_found_error",
+                                     "no resident chat model '" + id + "'");
+                           return;
+                       }
+                       res.set_header("Cache-Control", "no-store");
+                       sendJson(res, 200, ModelArchitectureJson::build(id, *cfg));
+                   });
+        // 8.34.11 — Net view: Hugin daemon status + one-prompt trace.
+        server->Get("/v1/admin/hugin",
+                   [this](const httplib::Request&, httplib::Response& res) {
+                       if (!requireAdmin(res)) return;
+                       sendAdmin(res, adminTrace.status());
+                   });
+        server->Post("/v1/admin/trace",
+                    [this](const httplib::Request& req, httplib::Response& res) {
+                        if (!requireAdmin(res)) return;
+                        sendAdmin(res, adminTrace.trace(req.body));
+                    });
+        // 8.34.7 — system load history: ?window=<seconds 60..86400, default
+        // 900>&max_points=<1..2000, default 300> (buckets are averaged).
         server->Get("/v1/admin/system/timeseries",
                    [this](const httplib::Request& req, httplib::Response& res) {
                        if (!requireAdmin(res)) return;

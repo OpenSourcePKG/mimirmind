@@ -597,6 +597,10 @@ int runServe(const CliArgs& args, const ::mimirmind::core::config::Config& cfg) 
         }
     }
 
+    // 8.34.11 — Hugin daemon for the admin Net view.
+    scfg.huginSocket         = cfg.server.admin.hugin.socket;
+    scfg.huginTimeoutSeconds = cfg.server.admin.hugin.timeoutSeconds;
+
     // Process-wide thermal / power / fan ancillaries (see ServerBootstrap).
     // Held as a local so the owning monitors (monitor/guard/powerMonitor)
     // outlive ApiServer::run below; printServeBanner reads them via
