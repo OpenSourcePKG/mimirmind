@@ -252,8 +252,9 @@ struct ApiServer::Impl {
                 const std::string authHeader =
                     req.get_header_value("Authorization");
                 const std::string_view tok = bearerToken(authHeader);
-                const core::security::ApiKey* hit = cfg.auth.store.match(tok);
-                if (hit == nullptr) {
+                const std::optional<core::security::ApiKey> hit =
+                    cfg.auth.store->match(tok);
+                if (!hit.has_value()) {
                     core::security::ScopedTenant::set({}, /*isAdmin=*/false);
                     res.set_header("WWW-Authenticate",
                                    "Bearer realm=\"mimirmind\"");

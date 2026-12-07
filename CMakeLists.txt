@@ -410,6 +410,7 @@ add_library(mimirmind_core_common STATIC
     src/core/log/Log.cpp
     src/core/os/GovernorLock.cpp
     src/core/security/ApiKeyStore.cpp
+    src/core/security/KeyHash.cpp
     src/core/security/SelfSignedCert.cpp
     src/runtime/serving/BatchCapacityProbe.cpp
     src/runtime/serving/PagedKvBlockAllocator.cpp
@@ -2056,6 +2057,22 @@ add_executable(serving_tests
 target_include_directories(serving_tests PRIVATE tests)
 
 target_link_libraries(serving_tests PRIVATE mimirmind_core_common)
+
+# ---- security_tests — pure-CPU tests for the API key store (8.34.2) ---------
+#
+# Runtime-mutable ApiKeyStore: hash-only persistence (0600, atomic), legacy
+# keyfile migration + tombstones, pinned config keys, last-admin guard,
+# expiry, read-only on a damaged store, concurrent match during mutation.
+#
+# Run via:   cmake --build build --target security_tests && build/security_tests
+
+add_executable(security_tests
+    tests/security_tests.cpp
+)
+
+target_include_directories(security_tests PRIVATE tests)
+
+target_link_libraries(security_tests PRIVATE mimirmind_core_common)
 
 # ---- gdn_prefix_cache_tests — roadmap 5.28.1.0 Inc-0 correctness gate -------
 #

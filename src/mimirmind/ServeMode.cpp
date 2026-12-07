@@ -192,9 +192,11 @@ bool provisionTls(const ::mimirmind::core::config::TlsSettings& in,
     return true;
 }
 
-// Provision bearer-token API keys into `scfg.auth`. Resolves the bind-aware
-// enabled default, loads explicit keys[] + keyFile, and — when auth is on and
-// no key is configured — auto-generates + persists one and logs it once.
+// Provision bearer-token API keys into `scfg.auth` (8.34.2). Sources, in
+// order: pinned config keys[] (memory only, read-only via the admin API), the
+// JSON key store (hashed keys managed through the admin API), and the legacy
+// keyfile whose keys are migrated into the store. When auth is on and no key
+// is usable, one admin key is auto-generated, stored and logged once.
 void provisionAuth(const ::mimirmind::core::config::AuthSettings& in,
                    const std::string&                             host,
                    const std::filesystem::path&                   dir,
@@ -214,82 +216,75 @@ void provisionAuth(const ::mimirmind::core::config::AuthSettings& in,
         return;
     }
 
-    // Parse an entry shaped as `key` or `name:key[:tenantId[:role]]`.
-    // `role` == "admin" grants access to the operator-only routes.
-    auto parseEntry = [](const std::string& raw) -> sec::ApiKey {
-        sec::ApiKey k;
-        const auto c1 = raw.find(':');
-        if (c1 == std::string::npos) {
-            k.name = "config"; k.key = raw; k.tenantId = "default";
-            return k;
-        }
-        k.name        = raw.substr(0, c1);
-        const auto c2 = raw.find(':', c1 + 1);
-        if (c2 == std::string::npos) {
-            k.key = raw.substr(c1 + 1); k.tenantId = k.name;
-        } else {
-            k.key         = raw.substr(c1 + 1, c2 - c1 - 1);
-            const auto c3 = raw.find(':', c2 + 1);
-            if (c3 == std::string::npos) {
-                k.tenantId = raw.substr(c2 + 1);
-            } else {
-                k.tenantId = raw.substr(c2 + 1, c3 - c2 - 1);
-                k.isAdmin  = (raw.substr(c3 + 1) == "admin");
-            }
-        }
-        if (k.tenantId.empty()) k.tenantId = k.name;
-        return k;
-    };
+    const std::filesystem::path storeFile =
+        in.storeFile.empty() ? (dir / "mimir-apikeys.json")
+                             : std::filesystem::path{in.storeFile};
+    out.store = std::make_shared<sec::ApiKeyStore>(storeFile.string());
+    sec::ApiKeyStore& store = *out.store;
 
     for (const std::string& raw : in.keys) {
-        sec::ApiKey k = parseEntry(raw);
-        if (!k.key.empty()) out.store.add(std::move(k));
+        if (auto e = sec::ApiKeyStore::parseEntry(raw, "config"); e.has_value()) {
+            store.addPinned(*e);
+        }
     }
+
+    (void)store.loadStore();   // logs + turns read-only on a damaged file
 
     const std::filesystem::path keyfile =
         in.keyFile.empty() ? (dir / "mimir-apikeys.txt")
                            : std::filesystem::path{in.keyFile};
-    for (sec::ApiKey& k : sec::ApiKeyStore::loadKeyFile(keyfile.string())) {
-        out.store.add(std::move(k));
+    const std::size_t migrated =
+        store.importLegacy(sec::ApiKeyStore::loadKeyFile(keyfile.string()));
+    if (migrated > 0) {
+        MM_LOG_INFO("main", "AUTH: migrated {} key(s) from {} into {} (hashed)",
+                    migrated, keyfile.string(), storeFile.string());
     }
 
-    if (!out.store.empty()) {
-        MM_LOG_INFO("main", "AUTH: enabled with {} API key(s)",
-                    out.store.size());
+    if (store.usableCount() > 0) {
+        MM_LOG_INFO("main", "AUTH: enabled with {} usable API key(s), store {}{}",
+                    store.usableCount(), storeFile.string(),
+                    store.readOnly() ? " (READ-ONLY)" : "");
         return;
     }
 
-    if (!in.autoGenerateKey) {
+    if (!in.autoGenerateKey || store.readOnly()) {
         MM_LOG_WARN("main",
-                    "AUTH: enabled but no key configured and "
-                    "autoGenerateKey=false — every request will 401. Set "
-                    "server.auth.keys or a keyFile.");
+                    "AUTH: enabled but no usable key and {} — every request "
+                    "will 401. Set server.auth.keys or fix the key store.",
+                    store.readOnly() ? "the key store is unreadable"
+                                     : "autoGenerateKey=false");
         return;
     }
 
-    // Auto-generate + persist a single key, and log it once, in full. The
-    // bootstrap key is admin so a bare `serve` can reach the operator-only
-    // routes (/v1/admin/tenants, /metrics) with the key it just printed.
-    sec::ApiKey k;
-    k.name     = "auto";
-    k.key      = sec::ApiKeyStore::generateKey();
-    k.tenantId = "default";
-    k.isAdmin  = true;
-    if (k.key.empty()) {
-        MM_LOG_ERROR("main", "AUTH: key auto-generation failed (CSPRNG) — "
-                             "auth is enabled but has no usable key");
+    // Auto-generate one admin key so a bare `serve` can reach the operator
+    // routes with the key it just printed. Logged once, in full — the store
+    // keeps only its hash.
+    auto created = store.create("auto", "default", /*isAdmin=*/true);
+    if (!created.has_value() && created.error() == sec::KeyStoreError::PersistFailed) {
+        // Store not writable: keep the bootstrap key in memory for this run
+        // (as before 8.34.2) rather than locking the operator out.
+        const std::string secret = sec::ApiKeyStore::generateKey();
+        if (!secret.empty()) {
+            store.addPinned({"auto", secret, "default", /*isAdmin=*/true});
+            MM_LOG_WARN("main",
+                        "AUTH: key store {} not writable — generated an admin "
+                        "key for this run only (memory).\n  ==> API key: {}",
+                        storeFile.string(), secret);
+            return;
+        }
+    }
+    if (!created.has_value()) {
+        MM_LOG_ERROR("main", "AUTH: key auto-generation failed ({}) — auth is "
+                             "enabled but has no usable key",
+                     sec::toString(created.error()));
         return;
     }
-    const bool persisted =
-        sec::ApiKeyStore::saveKeyFile(keyfile.string(), {k});
     MM_LOG_WARN("main",
-                "AUTH: no API key configured — generated one and saved it to "
-                "{}.\n  ==> API key: {}\n  Send it as: Authorization: Bearer "
-                "{}\n  Set server.auth.keys to manage keys explicitly.",
-                persisted ? keyfile.string() : "(memory only — keyfile not "
-                                               "writable)",
-                k.key, k.key);
-    out.store.add(std::move(k));
+                "AUTH: no API key configured — generated an admin key (hash "
+                "stored in {}).\n  ==> API key: {}\n  Send it as: "
+                "Authorization: Bearer {}\n  It is shown only now; manage keys "
+                "via /v1/admin/keys or server.auth.keys.",
+                storeFile.string(), created->secret, created->secret);
 }
 
 /// Print the human-readable "listening on …" status block once the server is

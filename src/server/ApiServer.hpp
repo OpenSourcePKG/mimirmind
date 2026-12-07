@@ -150,11 +150,13 @@ struct TlsConfig {
 
 /// Bearer-token API-key auth settings. When `enabled`, a pre-routing hook
 /// requires `Authorization: Bearer <key>` on protected routes and answers
-/// 401 otherwise. Keys are provisioned by ServeMode (explicit config, a
-/// keyfile, or a single auto-generated key).
+/// 401 otherwise. Keys are provisioned by ServeMode (pinned config keys, the
+/// JSON key store incl. migrated keyfile keys, or one auto-generated key).
+/// The store is shared and mutable at runtime (admin API, 8.34.3).
 struct AuthConfig {
-    bool                        enabled{false};
-    core::security::ApiKeyStore store{};
+    bool                                         enabled{false};
+    std::shared_ptr<core::security::ApiKeyStore> store{
+        std::make_shared<core::security::ApiKeyStore>()};
 };
 
 struct ServerConfig {

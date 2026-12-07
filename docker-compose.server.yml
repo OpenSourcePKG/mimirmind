@@ -37,8 +37,10 @@
 #     trust it explicitly. Provide server.tls.certFile+keyFile for a real one.
 #   - Every route requires `Authorization: Bearer <key>`. With no key
 #     configured the server generates one on first boot and logs it once,
-#     in full; it is also saved to <config-dir>/mimir-apikeys.txt. The
-#     auto-generated key is an admin key.
+#     in full — only its SHA-256 hash is stored, in
+#     <config-dir>/mimir-apikeys.json (the key store, managed at runtime via
+#     the admin API). The auto-generated key is an admin key. A legacy
+#     <config-dir>/mimir-apikeys.txt is migrated into the store on boot.
 #
 # ── Serve workflow (M7d/M7e OpenAI HTTP API) ──────────────────────────────
 #

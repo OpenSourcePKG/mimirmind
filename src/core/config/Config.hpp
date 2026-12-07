@@ -154,10 +154,16 @@ struct AuthSettings {
     std::optional<bool>      enabled{};
     /// Auto-generate + persist a key when auth is on and none is configured.
     bool                     autoGenerateKey{true};
-    /// Explicit keys. Each entry is `key` or `name:key[:tenantId]`.
+    /// Explicit keys. Each entry is `key` or `name:key[:tenantId[:role]]`.
+    /// Pinned: never persisted, read-only through the admin API.
     std::vector<std::string> keys{};
-    /// Keyfile path. Empty → default `<config-dir>/mimir-apikeys.txt`.
+    /// Legacy keyfile path (`name:key[:tenantId[:role]]` lines). Empty →
+    /// default `<config-dir>/mimir-apikeys.txt`. Read-only since 8.34.2:
+    /// its keys are migrated (hashed) into `storeFile` on boot.
     std::string              keyFile{};
+    /// JSON key store (hashed keys, managed through the admin API). Empty →
+    /// default `<config-dir>/mimir-apikeys.json`.
+    std::string              storeFile{};
 };
 
 /// Per-tenant (per-API-key) usage metrics for the admin routes.

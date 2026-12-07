@@ -381,7 +381,7 @@ ServerSettings parseServer(std::string_view      path,
         const auto& aj = j["auth"];
         if (!aj.is_object()) fail(path, "server.auth must be an object");
         checkKnownKeys(path, "server.auth", aj,
-                       {"enabled", "autoGenerateKey", "keys", "keyFile"});
+                       {"enabled", "autoGenerateKey", "keys", "keyFile", "storeFile"});
         s.auth.enabled = readOpt<bool>(path, "server.auth", aj, "enabled");
         if (const auto v = readOpt<bool>(path, "server.auth", aj, "autoGenerateKey"); v.has_value()) {
             s.auth.autoGenerateKey = *v;
@@ -399,6 +399,9 @@ ServerSettings parseServer(std::string_view      path,
         }
         if (const auto v = readOpt<std::string>(path, "server.auth", aj, "keyFile"); v.has_value()) {
             s.auth.keyFile = *v;
+        }
+        if (const auto v = readOpt<std::string>(path, "server.auth", aj, "storeFile"); v.has_value()) {
+            s.auth.storeFile = *v;
         }
     }
     if (j.contains("metrics")) {
