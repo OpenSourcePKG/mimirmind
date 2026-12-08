@@ -5,6 +5,7 @@
 
 #include "runtime/arch/ArchBackend.hpp"
 
+#include <cstdint>
 #include <span>
 
 namespace mimirmind::compute {
@@ -13,6 +14,7 @@ class ComputeOps;
 } // namespace mimirmind::compute
 
 namespace mimirmind::runtime {
+enum class KvDtype : std::uint8_t;
 class OpProfiler;
 } // namespace mimirmind::runtime
 
@@ -84,7 +86,22 @@ public:
                         std::span<const std::size_t> seqT,
                         BlockBuffers&                buffers) override;
 
+private:
+    /// K/V projection, per-head QK-RMSNorm and (sliding layers) RoPE for T new
+    /// rows of one slot, written at the cache's current length; Q (qRows, T
+    /// rows) is normed / roped in place. F32 caches are written in place; FP16
+    /// caches stage through fp32 scratch rows [stageRow, stageRow + T) of
+    /// buffers.kvK/VFp32Scratch and are cast into the cache (5.34.37).
+    void writeSlotQkv(std::size_t L, KvCache& cache, float* xRows, float* qRows,
+                      std::size_t T, std::size_t stageRow, BlockBuffers& buffers);
+
+public:
+
     [[nodiscard]] std::vector<std::size_t> kvDimPerLayer() const override;
+
+    /// 5.34.37: the slab paths (runBlockBatched / runBlockRagged) take F32 or
+    /// FP16 KV caches; FP16 stages K/V through fp32 scratch and casts on commit.
+    [[nodiscard]] static bool slabKvDtypeSupported(KvDtype dtype) noexcept;
 
     [[nodiscard]] std::pair<std::size_t, std::size_t>
         maxQKVDims() const override;

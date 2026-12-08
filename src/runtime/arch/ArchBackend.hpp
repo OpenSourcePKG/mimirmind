@@ -87,6 +87,8 @@ struct ArchCapabilities {
     /// slots with per-slot row counts (decode rows and prefill chunks in the
     /// same forward). Enables the 5.34.36 fold on the slab substrate.
     bool supportsRaggedSlab = false;
+    /// 5.34.37: the slab paths accept FP16 KV caches (half the slab memory).
+    bool supportsSlabKvFp16 = false;
 };
 
 /**

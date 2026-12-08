@@ -971,13 +971,23 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
         dims.rmsNormEps     = _e.config().rmsNormEps;
         dims.scaleEmbedding = _e.backend()->capabilities().scalesEmbedding;
 
-        // F32 KV only. The Gemma 4 batched-decode attention (M-L0.Batch
+        // F32 KV by default. The Gemma 4 batched-decode attention (M-L0.Batch
         // Phase 1, runAttentionSectionBatched) supports F32 KV exclusively —
-        // it throws on Q8_0/FP16 — so the serving slab substrate is always
-        // F32, independent of the engine's single-session `_kvDtype` (which
-        // may be Q8_0 on the NUC). This mirrors PagedKvPool's F32 baseline;
-        // the two KV substrates and the single-session cache are separate.
-        const KvDtype kvDtype = KvDtype::F32;
+        // it throws on Q8_0/FP16 — so the slab substrate is F32, independent
+        // of the engine's single-session `_kvDtype` (which may be Q8_0 on the
+        // NUC). 5.34.37: backends whose slab paths stage K/V through fp32 and
+        // cast on commit (kolibri1) take FP16 slabs with
+        // MIMIRMIND_SLAB_KV_FP16=1 — half the slab memory.
+        const KvDtype kvDtype = [&] {
+            const char* e = std::getenv("MIMIRMIND_SLAB_KV_FP16");
+            const bool  want = e != nullptr && e[0] == '1' && e[1] == '\0';
+            if (want && !_e.backend()->capabilities().supportsSlabKvFp16) {
+                MM_LOG_WARN("serving", "MIMIRMIND_SLAB_KV_FP16=1 ignored: backend '{}' has no FP16 slab path",
+                            _e.backend()->name());
+                return KvDtype::F32;
+            }
+            return want ? KvDtype::FP16 : KvDtype::F32;
+        }();
         l0->slab = serving::KvCacheSlabPool::forBackend(
             *_e.ops(), *_e.backend(), maxBatch, maxContext, kvDtype);
         l0->stepper = std::make_unique<serving::SlabDecodeStepper>(
@@ -1004,9 +1014,9 @@ void ServingSession::ensureServingState(std::size_t maxBatch,
 
         MM_LOG_INFO("serving",
                     "L0 slab serving state: maxBatch={} maxContext={} "
-                    "prefillChunk={} raggedRows={} (backend '{}')",
+                    "prefillChunk={} raggedRows={} kv={} (backend '{}')",
                     maxBatch, maxContext, l0->prefillChunk, l0->raggedRows,
-                    _e.backend()->name());
+                    kvDtype == KvDtype::FP16 ? "fp16" : "f32", _e.backend()->name());
         _l0 = std::move(l0);
         return;
     }
@@ -3423,6 +3433,16 @@ ServingSession::generateBatchMtpMulti(
     std::vector<std::vector<std::int32_t>> result(N);
     for (std::size_t p = 0; p < N; ++p) result[order[p]] = std::move(out[p]);
     return result;
+}
+
+std::size_t ServingSession::substrateMaxBatch() const noexcept {
+    if (_state != nullptr) return _state->maxBatch;
+    return _l0 != nullptr ? _l0->maxBatch : 0;
+}
+
+std::size_t ServingSession::substrateMaxContext() const noexcept {
+    if (_state != nullptr) return _state->maxContext;
+    return _l0 != nullptr ? _l0->maxContext : 0;
 }
 
 std::size_t ServingSession::maxBatch() const noexcept {

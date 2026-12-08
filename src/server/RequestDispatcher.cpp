@@ -167,11 +167,11 @@ std::optional<ModelSettingsJson::Inputs> RequestDispatcher::residentSettings(con
     in.maxContextTokens = eng->maxContextTokens();
     in.engineKvDtype    = kvDtypeName(eng->kvDtype());
     in.servingClass     = eng->servingClassEnabled();
-    if (const auto* s = eng->servingOrNull(); s != nullptr && s->maxBatch() > 0) {
+    if (const auto* s = eng->servingOrNull(); s != nullptr && s->substrateMaxBatch() > 0) {
         ModelSettingsJson::Serving sv;
         sv.slab            = s->slabSubstrate();
-        sv.maxBatch        = s->maxBatch();
-        sv.maxContext      = s->maxContext();
+        sv.maxBatch        = s->substrateMaxBatch();
+        sv.maxContext      = s->substrateMaxContext();
         sv.prefillChunk    = s->prefillChunkSize();
         sv.prefillMaxRows  = s->prefillMaxRows();
         sv.kvDtype         = kvDtypeName(s->servingKvDtype());

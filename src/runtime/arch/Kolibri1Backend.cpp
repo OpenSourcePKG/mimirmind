@@ -98,11 +98,7 @@ void Kolibri1Backend::runBlock(std::size_t   blockIdx,
     // --- weights ---------------------------------------------------------
     const auto& attnNorm = requireBlk(_weights, L, "attn_norm.weight");
     const auto& qW       = requireBlk(_weights, L, "attn_q.weight");
-    const auto& kW       = requireBlk(_weights, L, "attn_k.weight");
-    const auto& vW       = requireBlk(_weights, L, "attn_v.weight");
     const auto& oW       = requireBlk(_weights, L, "attn_output.weight");
-    const auto& qNorm    = requireBlk(_weights, L, "attn_q_norm.weight");
-    const auto& kNorm    = requireBlk(_weights, L, "attn_k_norm.weight");
     const auto& postAttn = requireBlk(_weights, L, "post_attn_norm.weight");
     const auto& preFfn   = requireBlk(_weights, L, "post_attention_norm.weight");
     const auto& postFfn  = requireBlk(_weights, L, "post_ffn_norm.weight");
@@ -122,41 +118,14 @@ void Kolibri1Backend::runBlock(std::size_t   blockIdx,
     // Q/K/V projections (FP8/BF16 weights dispatch on GgmlType). K/V go
     // straight into this layer's cache slot at row curLen (F32-KV path);
     // Q into the fresh qBuf.
-    float* const kSlot = cache.writeSlotKf32(L);
-    float* const vSlot = cache.writeSlotVf32(L);
-    {
-        compute::UnorderedScope u{_ops};
-        _gmm.matmulAsync(qW.type, qW.usmPtr, qDim,  d_model, normBuf, T, qBuf,  scratch);
-        _gmm.matmulAsync(kW.type, kW.usmPtr, kvDim, d_model, normBuf, T, kSlot, scratch);
-        _gmm.matmulAsync(vW.type, vW.usmPtr, kvDim, d_model, normBuf, T, vSlot, scratch);
-    }
-    // 7.4.4 Rune LowRank overlays (no-op without a lowrank rune); K/V land in
-    // the F32 cache slot before the QK-norm, like the base projection.
+    // Q projection; K/V go into this layer's cache rows at curLen (F32 in
+    // place, FP16 staged through fp32 scratch and cast, 5.34.37), with the
+    // per-head QK-RMSNorm (no V norm in Kolibri-1) and RoPE on sliding layers
+    // (full-attention layers are NoPE) — writeSlotQkv.
+    _gmm.matmulAsync(qW.type, qW.usmPtr, qDim, d_model, normBuf, T, qBuf, scratch);
+    // 7.4.4 Rune LowRank overlays (no-op without a lowrank rune).
     applyLowRank(L, "attn_q.weight", normBuf, T, qBuf, scratch);
-    applyLowRank(L, "attn_k.weight", normBuf, T, kSlot, scratch);
-    applyLowRank(L, "attn_v.weight", normBuf, T, vSlot, scratch);
-
-    // Per-head QK-RMSNorm, writing the normed K back into the cache at row
-    // curLen; Q normed in place in qBuf. V has no norm in Kolibri-1 (the
-    // reference kolibri1.py has only q_norm/k_norm), so vBase is nullptr and
-    // the fused op leaves the V rows as projected.
-    _ops.rmsNormQkvAsync(qBuf, static_cast<const float*>(qNorm.usmPtr),
-                         const_cast<void*>(cache.baseK(L)),
-                         static_cast<const float*>(kNorm.usmPtr),
-                         /*vBase=*/nullptr,
-                         T * nHeads, T * nKvHeads, headDim, eps,
-                         /*writeOffset=*/curLen, kvDim,
-                         KvDtype::F32, /*useStagingSlot=*/false);
-
-    // RoPE — ONLY on sliding layers (full-attention layers are NoPE).
-    if (isSliding) {
-        const float ropeBase = _config.ropeFreqBaseSwa;
-        compute::UnorderedScope u{_ops};
-        _ops.ropeInPlaceAsync(qBuf, T, nHeads, headDim, curLen, ropeBase);
-        _ops.ropeInPlaceAsync(const_cast<void*>(cache.baseK(L)), T, nKvHeads,
-                              headDim, curLen, ropeBase,
-                              /*writeOffsetStride=*/kvDim, KvDtype::F32);
-    }
+    writeSlotQkv(L, cache, normBuf, qBuf, T, /*stageRow=*/0, buffers);
     if (diag) {
         dumpStage("q_pos", L, qBuf, T, qDim);
     }
@@ -169,8 +138,10 @@ void Kolibri1Backend::runBlock(std::size_t   blockIdx,
     // reads (F32 cache rows [0, totalLen)), and the window, so attention
     // patterns can be rebuilt exactly. No-op unless a stage tap asks.
     tapStage(_gmm, _ops, "Qcur", L, qBuf, T, qDim);
-    tapStage(_gmm, _ops, "Kcur", L, static_cast<const float*>(cache.baseK(L)), totalLen, kvDim);
-    tapStage(_gmm, _ops, "Vcur", L, static_cast<const float*>(cache.baseV(L)), totalLen, kvDim);
+    if (cache.dtype() == KvDtype::F32) {   // only an F32 cache holds plain floats
+        tapStage(_gmm, _ops, "Kcur", L, static_cast<const float*>(cache.baseK(L)), totalLen, kvDim);
+        tapStage(_gmm, _ops, "Vcur", L, static_cast<const float*>(cache.baseV(L)), totalLen, kvDim);
+    }
 
     _ops.attentionAsync(qBuf, cache.baseK(L), cache.baseV(L),
                         /*T_q=*/T, /*T_k=*/totalLen, nHeads, nKvHeads, headDim,
@@ -206,6 +177,75 @@ void Kolibri1Backend::runBlock(std::size_t   blockIdx,
     dumpStage("l_out", L, x, T, d_model);
 }
 
+bool Kolibri1Backend::slabKvDtypeSupported(KvDtype dtype) noexcept {
+    return dtype == KvDtype::F32 || dtype == KvDtype::FP16;
+}
+
+void Kolibri1Backend::writeSlotQkv(std::size_t L, KvCache& cache, float* xRows, float* qRows,
+                                   std::size_t T, std::size_t stageRow, BlockBuffers& buffers) {
+    const std::size_t d_model  = _config.embeddingLength;
+    const std::size_t headDim  = _config.headDim(L);
+    const std::size_t nHeads   = _config.headCount;
+    const std::size_t nKvHeads = _config.headCountKvFor(L);
+    const std::size_t kvDim    = nKvHeads * headDim;
+    const float       eps      = _config.rmsNormEps;
+    const bool        isSliding = (L < _config.slidingWindowPattern.size())
+                                  && static_cast<bool>(_config.slidingWindowPattern[L]);
+    const std::size_t curLen   = cache.length();
+    const KvDtype     dtype    = cache.dtype();
+    const bool        staged   = dtype == KvDtype::FP16;
+    if (!slabKvDtypeSupported(dtype)) {
+        throw std::runtime_error("Kolibri1Backend: KV cache dtype must be F32 or FP16");
+    }
+
+    const auto& kW    = requireBlk(_weights, L, "attn_k.weight");
+    const auto& vW    = requireBlk(_weights, L, "attn_v.weight");
+    const auto& qNorm = requireBlk(_weights, L, "attn_q_norm.weight");
+    const auto& kNorm = requireBlk(_weights, L, "attn_k_norm.weight");
+    float* const scratch = buffers.matmulScratch.as<float>();
+
+    if (staged && (buffers.kvKFp32Scratch.get() == nullptr || buffers.kvVFp32Scratch.get() == nullptr)) {
+        throw std::runtime_error("Kolibri1Backend: FP16 slab KV needs the fp32 K/V staging scratch");
+    }
+    // F32: project straight into the cache slot at row curLen. FP16: project
+    // into fp32 scratch rows, norm + RoPE there (RoPE cannot run on fp16
+    // storage), then cast into the cache at curLen.
+    float* const kRows = staged ? buffers.kvKFp32Scratch.as<float>() + stageRow * kvDim
+                                : cache.writeSlotKf32(L);
+    float* const vRows = staged ? buffers.kvVFp32Scratch.as<float>() + stageRow * kvDim
+                                : cache.writeSlotVf32(L);
+    {
+        compute::UnorderedScope u{_ops};
+        _gmm.matmulAsync(kW.type, kW.usmPtr, kvDim, d_model, xRows, T, kRows, scratch);
+        _gmm.matmulAsync(vW.type, vW.usmPtr, kvDim, d_model, xRows, T, vRows, scratch);
+    }
+    applyLowRank(L, "attn_k.weight", xRows, T, kRows, scratch);
+    applyLowRank(L, "attn_v.weight", xRows, T, vRows, scratch);
+
+    // Per-head QK-RMSNorm (no V norm in Kolibri-1). F32 writes K back at row
+    // curLen of the cache; staged works on the scratch rows (offset 0).
+    void* const kNormBase = staged ? static_cast<void*>(kRows) : const_cast<void*>(cache.baseK(L));
+    _ops.rmsNormQkvAsync(qRows, static_cast<const float*>(qNorm.usmPtr),
+                         kNormBase, static_cast<const float*>(kNorm.usmPtr),
+                         /*vBase=*/nullptr,
+                         T * nHeads, T * nKvHeads, headDim, eps,
+                         /*writeOffset=*/staged ? 0 : curLen, kvDim,
+                         KvDtype::F32, /*useStagingSlot=*/staged);
+    // RoPE only on sliding layers (full-attention layers are NoPE); the angle
+    // always starts at curLen, the write stride is 0 on the scratch rows.
+    if (isSliding) {
+        const float ropeBase = _config.ropeFreqBaseSwa;
+        compute::UnorderedScope u{_ops};
+        _ops.ropeInPlaceAsync(qRows, T, nHeads, headDim, curLen, ropeBase);
+        _ops.ropeInPlaceAsync(kNormBase, T, nKvHeads, headDim, curLen, ropeBase,
+                              /*writeOffsetStride=*/staged ? 0 : kvDim, KvDtype::F32);
+    }
+    if (staged) {
+        _ops.kvCommitFp16Async(kRows, const_cast<void*>(cache.baseK(L)), T, kvDim, curLen);
+        _ops.kvCommitFp16Async(vRows, const_cast<void*>(cache.baseV(L)), T, kvDim, curLen);
+    }
+}
+
 void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
                                       float*                    x,
                                       std::size_t               nSeq,
@@ -225,7 +265,6 @@ void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
     const std::size_t nHeads   = _config.headCount;
     const std::size_t nKvHeads = _config.headCountKvFor(L);
     const std::size_t qDim     = nHeads * headDim;
-    const std::size_t kvDim    = nKvHeads * headDim;
     const float       eps      = _config.rmsNormEps;
     const bool        isSliding = (L < _config.slidingWindowPattern.size())
                                   && static_cast<bool>(_config.slidingWindowPattern[L]);
@@ -234,19 +273,15 @@ void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
         throw std::runtime_error("Kolibri1Backend::runBlockBatched: caches.size() != nSeq");
     }
     for (std::size_t i = 0; i < nSeq; ++i) {
-        if (caches[i] == nullptr || caches[i]->dtype() != KvDtype::F32) {
+        if (caches[i] == nullptr || !slabKvDtypeSupported(caches[i]->dtype())) {
             throw std::runtime_error(
-                "Kolibri1Backend::runBlockBatched: batched decode needs a non-null F32 KV cache per slot");
+                "Kolibri1Backend::runBlockBatched: batched decode needs a non-null F32 or FP16 KV cache per slot");
         }
     }
 
     const auto& attnNorm = requireBlk(_weights, L, "attn_norm.weight");
     const auto& qW       = requireBlk(_weights, L, "attn_q.weight");
-    const auto& kW       = requireBlk(_weights, L, "attn_k.weight");
-    const auto& vW       = requireBlk(_weights, L, "attn_v.weight");
     const auto& oW       = requireBlk(_weights, L, "attn_output.weight");
-    const auto& qNorm    = requireBlk(_weights, L, "attn_q_norm.weight");
-    const auto& kNorm    = requireBlk(_weights, L, "attn_k_norm.weight");
     const auto& postAttn = requireBlk(_weights, L, "post_attn_norm.weight");
     const auto& preFfn   = requireBlk(_weights, L, "post_attention_norm.weight");
     const auto& postFfn  = requireBlk(_weights, L, "post_ffn_norm.weight");
@@ -269,7 +304,6 @@ void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
     // amortised the weight read at M=nSeq).
     const float       scale    = _config.attentionScaleFor(headDim);
     const std::size_t window   = isSliding ? _config.slidingWindow : 0;
-    const float       ropeBase = _config.ropeFreqBaseSwa;
     for (std::size_t i = 0; i < nSeq; ++i) {
         KvCache&          cache    = *caches[i];
         const std::size_t curLen   = cache.length();
@@ -277,34 +311,9 @@ void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
         float* const      xRow     = normBuf + i * d_model;
         float* const      qRow     = qBuf    + i * qDim;
         float* const      aRow     = attnOut + i * qDim;
-        float* const      kSlot    = cache.writeSlotKf32(L);
-        float* const      vSlot    = cache.writeSlotVf32(L);
-
-        {
-            compute::UnorderedScope u{_ops};
-            _gmm.matmulAsync(kW.type, kW.usmPtr, kvDim, d_model, xRow, 1, kSlot, scratch);
-            _gmm.matmulAsync(vW.type, vW.usmPtr, kvDim, d_model, xRow, 1, vSlot, scratch);
-        }
-        applyLowRank(L, "attn_k.weight", xRow, 1, kSlot, scratch);
-        applyLowRank(L, "attn_v.weight", xRow, 1, vSlot, scratch);
-        // Per-head QK-RMSNorm (Q in qRow, K written back into the cache at
-        // curLen; no V norm, as in runBlock), the same fused op the
-        // single-session path uses.
-        _ops.rmsNormQkvAsync(qRow, static_cast<const float*>(qNorm.usmPtr),
-                             const_cast<void*>(cache.baseK(L)),
-                             static_cast<const float*>(kNorm.usmPtr),
-                             /*vBase=*/nullptr,
-                             nHeads, nKvHeads, headDim, eps,
-                             /*writeOffset=*/curLen, kvDim,
-                             KvDtype::F32, /*useStagingSlot=*/false);
-        // RoPE only on sliding layers (full-attention is NoPE), per-seq startPos.
-        if (isSliding) {
-            compute::UnorderedScope u{_ops};
-            _ops.ropeInPlaceAsync(qRow, 1, nHeads, headDim, curLen, ropeBase);
-            _ops.ropeInPlaceAsync(const_cast<void*>(cache.baseK(L)), 1, nKvHeads,
-                                  headDim, curLen, ropeBase,
-                                  /*writeOffsetStride=*/kvDim, KvDtype::F32);
-        }
+        // K/V proj + QK-norm + RoPE into the slot (F32 in place, FP16 staged
+        // through scratch row i), same math as the single-session runBlock.
+        writeSlotQkv(L, cache, xRow, qRow, 1, /*stageRow=*/i, buffers);
         _ops.attentionAsync(qRow, cache.baseK(L), cache.baseV(L),
                             /*T_q=*/1, /*T_k=*/totalLen, nHeads, nKvHeads, headDim,
                             /*positionOffset=*/curLen, scale, aRow,
@@ -345,7 +354,6 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
     const std::size_t nHeads   = _config.headCount;
     const std::size_t nKvHeads = _config.headCountKvFor(L);
     const std::size_t qDim     = nHeads * headDim;
-    const std::size_t kvDim    = nKvHeads * headDim;
     const float       eps      = _config.rmsNormEps;
     const bool        isSliding = (L < _config.slidingWindowPattern.size())
                                   && static_cast<bool>(_config.slidingWindowPattern[L]);
@@ -356,9 +364,9 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
     }
     std::size_t R = 0;
     for (std::size_t s = 0; s < caches.size(); ++s) {
-        if (caches[s] == nullptr || caches[s]->dtype() != KvDtype::F32 || seqT[s] == 0) {
+        if (caches[s] == nullptr || !slabKvDtypeSupported(caches[s]->dtype()) || seqT[s] == 0) {
             throw std::runtime_error(
-                "Kolibri1Backend::runBlockRagged: needs a non-null F32 KV cache and "
+                "Kolibri1Backend::runBlockRagged: needs a non-null F32 or FP16 KV cache and "
                 "seqT > 0 per slot");
         }
         R += seqT[s];
@@ -366,11 +374,7 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
 
     const auto& attnNorm = requireBlk(_weights, L, "attn_norm.weight");
     const auto& qW       = requireBlk(_weights, L, "attn_q.weight");
-    const auto& kW       = requireBlk(_weights, L, "attn_k.weight");
-    const auto& vW       = requireBlk(_weights, L, "attn_v.weight");
     const auto& oW       = requireBlk(_weights, L, "attn_output.weight");
-    const auto& qNorm    = requireBlk(_weights, L, "attn_q_norm.weight");
-    const auto& kNorm    = requireBlk(_weights, L, "attn_k_norm.weight");
     const auto& postAttn = requireBlk(_weights, L, "post_attn_norm.weight");
     const auto& preFfn   = requireBlk(_weights, L, "post_attention_norm.weight");
     const auto& postFfn  = requireBlk(_weights, L, "post_ffn_norm.weight");
@@ -390,7 +394,6 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
     // --- per slot: K/V proj into its cache, QK-norm, RoPE, attention -----
     const float       scale    = _config.attentionScaleFor(headDim);
     const std::size_t window   = isSliding ? _config.slidingWindow : 0;
-    const float       ropeBase = _config.ropeFreqBaseSwa;
     std::size_t off = 0;
     for (std::size_t s = 0; s < caches.size(); ++s) {
         KvCache&          cache    = *caches[s];
@@ -404,31 +407,9 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
         float* const xRows = normBuf + off * d_model;
         float* const qRows = qBuf    + off * qDim;
         float* const aRows = attnOut + off * qDim;
-        float* const kSlot = cache.writeSlotKf32(L);
-        float* const vSlot = cache.writeSlotVf32(L);
-        {
-            compute::UnorderedScope u{_ops};
-            _gmm.matmulAsync(kW.type, kW.usmPtr, kvDim, d_model, xRows, T, kSlot, scratch);
-            _gmm.matmulAsync(vW.type, vW.usmPtr, kvDim, d_model, xRows, T, vSlot, scratch);
-        }
-        applyLowRank(L, "attn_k.weight", xRows, T, kSlot, scratch);
-        applyLowRank(L, "attn_v.weight", xRows, T, vSlot, scratch);
-        // Per-head QK-RMSNorm (no V norm, as in runBlock).
-        _ops.rmsNormQkvAsync(qRows, static_cast<const float*>(qNorm.usmPtr),
-                             const_cast<void*>(cache.baseK(L)),
-                             static_cast<const float*>(kNorm.usmPtr),
-                             /*vBase=*/nullptr,
-                             T * nHeads, T * nKvHeads, headDim, eps,
-                             /*writeOffset=*/curLen, kvDim,
-                             KvDtype::F32, /*useStagingSlot=*/false);
-        // RoPE only on sliding layers (full-attention layers are NoPE).
-        if (isSliding) {
-            compute::UnorderedScope u{_ops};
-            _ops.ropeInPlaceAsync(qRows, T, nHeads, headDim, curLen, ropeBase);
-            _ops.ropeInPlaceAsync(const_cast<void*>(cache.baseK(L)), T, nKvHeads,
-                                  headDim, curLen, ropeBase,
-                                  /*writeOffsetStride=*/kvDim, KvDtype::F32);
-        }
+        // K/V proj + QK-norm + RoPE (F32 in place, FP16 staged through the
+        // scratch rows of this slot's chunk).
+        writeSlotQkv(L, cache, xRows, qRows, T, /*stageRow=*/off, buffers);
         _ops.attentionAsync(qRows, cache.baseK(L), cache.baseV(L),
                             /*T_q=*/T, /*T_k=*/totalLen, nHeads, nKvHeads, headDim,
                             /*positionOffset=*/curLen, scale, aRows,
@@ -748,6 +729,7 @@ ArchCapabilities Kolibri1Backend::computeCapabilities() const {
     caps.supportsBatchedDecode = true;
     caps.lmHeadExact           = true;   // BF16 lm_head (checkpoint dtype), F32 activations
     caps.supportsRaggedSlab    = true;   // 5.34.36 runBlockRagged (slab fold)
+    caps.supportsSlabKvFp16    = true;   // 5.34.37 FP16 slab KV (staged commit)
     return caps;
 }
 

@@ -3997,7 +3997,8 @@ void GpuOps::attentionPrefillFlashAsync(const float* q, const void* k,
         (nQPerKv > 1) &&
         (nQPerKv <= kFlashPrefillGqaMaxQPerKv) &&
         (headDim <= kFlashTcMaxHeadDim) &&
-        (headDim % 16 == 0);
+        (headDim % 16 == 0) &&
+        (slidingWindow == 0);   // the TC kernels have no SWA mask (5.34.37)
     resolveFp16GqaTcPrefillSmem(useFp16GqaTc, nQPerKv, headDim);
     // Step 3 — opt-in FP16 tensor-core FA-2 kernel (q-tiled, headDim-bounded).
     const bool useFp16Tc =
@@ -4005,7 +4006,8 @@ void GpuOps::attentionPrefillFlashAsync(const float* q, const void* k,
         (kvDtype == runtime::KvDtype::FP16) &&
         _prefillFp16TcEnabled &&
         (headDim <= kFlashTcMaxHeadDim) &&
-        (headDim % 16 == 0);
+        (headDim % 16 == 0) &&
+        (slidingWindow == 0);   // no SWA mask in the kernel: window layers use the scalar fp16 kernel
 
     core::cuda::CudaKernel* kernelPtr = &_pimpl->_attentionPrefillFlashKernel;
     if (kvDtype == runtime::KvDtype::FP16) {
