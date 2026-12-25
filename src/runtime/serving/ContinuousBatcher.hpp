@@ -165,7 +165,8 @@ public:
         std::vector<std::int32_t> stopIds,
         std::string               tenantId   = {},
         compute::SamplingParams   sampling   = {},
-        std::shared_ptr<model::ToolCallConstraint> constraint = nullptr);
+        std::shared_ptr<model::ToolCallConstraint> constraint = nullptr,
+        std::string               cacheScope = {});
 
     /// Request early termination (e.g. the streaming client disconnected).
     /// The worker retires the request at the next iteration and frees its
@@ -226,6 +227,9 @@ private:
         // Part of the warm-slot match key: KV computed under one rune set is
         // never reused for another. Set per account once 7.19.2 lands.
         std::uint64_t                   runeSet{0};
+        // 5.34.15 — customer isolation scope (GenerateParams::cacheScope).
+        // Part of the warm-slot match key: no KV reuse across customers.
+        std::string                     cacheScope;
     };
 
     struct Slot {
@@ -269,6 +273,7 @@ private:
         std::vector<std::int32_t>       residentTokens;
         std::uint64_t                   residentTick{0};   // LRU recency
         std::uint64_t                   runeSet{0};        // 5.34.15, see Pending
+        std::string                     cacheScope;        // 5.34.15, see Pending
         // Where this slot's prefill begins: 0 for a cold admit; the matched lcp
         // for a warm continuation reuse (so prefillSlot skips [0,lcp), keeps the
         // resident KV+SSM, and does NOT re-zero the recurrence).
@@ -388,9 +393,11 @@ private:
     /// Returns the resident slot to reuse (SIZE_MAX if none) and, via
     /// `outReusePos`, the interior-checkpoint token position to resume from
     /// (0 when no slot matches). See the .cpp for the largest-checkpoint<=LCP rule.
-    /// 5.34.15: only slots resident under the same `runeSet` match.
+    /// 5.34.15: only slots resident under the same `runeSet` AND the same
+    /// customer `cacheScope` match.
     [[nodiscard]] std::size_t findWarmSlot(std::span<const std::int32_t> prompt,
                                            std::uint64_t runeSet,
+                                           std::string_view cacheScope,
                                            std::size_t& outReusePos) const;
 
     /// 5.28.1.3 LRU-preserve — pick a free slot for a cold admit: lowest

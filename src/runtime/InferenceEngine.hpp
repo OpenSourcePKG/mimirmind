@@ -105,6 +105,11 @@ struct GenerateParams {
     std::size_t                  maxNewTokens{256};
     compute::SamplingParams      sampling{};
     std::vector<std::int32_t>    stopIds{};
+    // 5.34.15 — prefix-reuse isolation scope (like vLLM's `cache_salt`): KV
+    // computed for one scope is never reused for a request of another scope.
+    // Set by the HTTP layer to the owning customer (tenant, else API key);
+    // empty only when auth is off.
+    std::string                  cacheScope{};
 };
 
 /**

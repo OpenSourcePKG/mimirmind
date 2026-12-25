@@ -566,7 +566,7 @@ void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
 
 std::size_t ContinuousBatcher::findWarmSlot(
         std::span<const std::int32_t> prompt, std::uint64_t runeSet,
-        std::size_t& outReusePos) const {
+        std::string_view cacheScope, std::size_t& outReusePos) const {
     outReusePos = 0;
     if (!_warmSlot || prompt.empty()) {
         return std::numeric_limits<std::size_t>::max();
@@ -600,7 +600,8 @@ std::size_t ContinuousBatcher::findWarmSlot(
     for (std::size_t i = 0; i < _slots.size(); ++i) {
         const Slot& s = _slots[i];
         // 5.34.15: KV computed under another rune set is never reused.
-        if (!s.resident || s.occupied || s.runeSet != runeSet) {
+        if (!s.resident || s.occupied || s.runeSet != runeSet ||
+            s.cacheScope != cacheScope) {
             continue;
         }
         ++residentCount;
@@ -679,7 +680,8 @@ std::shared_ptr<ServingRequest> ContinuousBatcher::submit(
         std::vector<std::int32_t> prompt, std::size_t maxNew,
         std::vector<std::int32_t> stopIds, std::string tenantId,
         compute::SamplingParams sampling,
-        std::shared_ptr<model::ToolCallConstraint> constraint) {
+        std::shared_ptr<model::ToolCallConstraint> constraint,
+        std::string cacheScope) {
     auto req = std::make_shared<ServingRequest>();
     req->tenantId = std::move(tenantId);
     if (prompt.empty()) {
@@ -765,6 +767,7 @@ std::shared_ptr<ServingRequest> ContinuousBatcher::submit(
         p.stopIds    = std::move(stopIds);
         p.sampling   = sampling;
         p.constraint = std::move(constraint);
+        p.cacheScope = std::move(cacheScope);
         _waiting.push_back(std::move(p));
     }
     _cv.notify_all();
@@ -2263,7 +2266,7 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                      it != _waiting.end() &&
                      (_admitPerIter == 0 || admitted < _admitPerIter); ) {
                     std::size_t reusePos = 0;
-                    std::size_t ws = findWarmSlot(it->prompt, it->runeSet, reusePos);
+                    std::size_t ws = findWarmSlot(it->prompt, it->runeSet, it->cacheScope, reusePos);
                     if (ws == std::numeric_limits<std::size_t>::max()) {
                         ++it;
                         continue;
@@ -2320,6 +2323,7 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                     s.constraint     = it->constraint;
                     s.prefillStart = reusePos;   // resume from the interior checkpoint
                     s.runeSet      = it->runeSet;
+                    s.cacheScope   = it->cacheScope;
                     s.admitAt      = std::chrono::steady_clock::now();
                     if (_kvBudget.enabled()) {
                         _kvBudget.onAdmit(ws, need);   // 5.34.15
@@ -2396,6 +2400,7 @@ void ContinuousBatcher::admitCrossSlots(std::size_t& admitted,
                     s.constraint     = it->constraint;
                     s.prefillStart = xpos;   // KV+SSM for [0,xpos) copied in
                     s.runeSet      = it->runeSet;   // 5.34.15
+                    s.cacheScope   = it->cacheScope;
                     s.admitAt      = std::chrono::steady_clock::now();
                     _engine.setServingSlotSampling(
                         i, it->sampling, std::span<const std::int32_t>(s.prompt));
@@ -2519,6 +2524,7 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                 // free the slot's stale interior-checkpoint ring.
                 s.prefillStart = 0;
                 s.runeSet      = p.runeSet;   // 5.34.15
+                s.cacheScope   = p.cacheScope;
                 s.admitAt      = std::chrono::steady_clock::now();
                 s.resident     = false;
                 s.residentTokens.clear();

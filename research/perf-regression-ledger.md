@@ -1235,3 +1235,13 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - Live verify: probe 10/10 identical vs A, multi-turn texts 8/8, cc2 28k follow-up 0.25 s, 0 illegal.
 - Known: warm resume is not bit-identical to cold prefill (e.g. trailing period), same class as
   vLLM prefix caching.
+
+## 2026-12-25 23:10 — 5.34.15 warm-slot customer isolation (cacheScope) — GB10 prod
+
+- Binary 2c3a5cbe. Warm-slot match key now = token prefix + rune set + customer scope (tenant,
+  else API key; like vLLM `cache_salt`). Rollback to the unscoped build:
+  `build-cudnn/mimirmind.prodbak_53415s` (= f1eda79c); to pre-5.34.15: `mimirmind.prodbak_53415`.
+- Live verify: probe 10/10 vs A, multi-turn texts 8/8, 28k follow-up 0.28 s, 0 illegal. Two-key
+  test (temp key, deleted afterwards): key B on key A's system prompt -> cached 0; B's own
+  follow-up -> cached 4996 (0.2 s).
+- Not scoped yet: GDN cross-slot store (qwen3.6, not loaded in prod).

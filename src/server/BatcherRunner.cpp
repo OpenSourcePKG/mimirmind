@@ -31,7 +31,8 @@ std::vector<std::int32_t> BatcherRunner::run(
     // 8.19.13.2: an optional tool-call grammar constraint rides along.
     auto req = batcher.submit(std::move(promptIds), params.maxNewTokens,
                               std::move(stopIds), std::move(tenantId),
-                              params.sampling, std::move(constraint));
+                              params.sampling, std::move(constraint),
+                              params.cacheScope);
     // 8.34.3 — an admin revoke with abortInFlight cancels the request right
     // away, even before its first token (queued / long prefill).
     if (abort != nullptr) {

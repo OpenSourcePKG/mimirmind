@@ -415,6 +415,15 @@ bool ChatCompletionHandler::prepareChatRequest(
 
     params.maxNewTokens = cr.maxTokens > 0 ? cr.maxTokens : _cfg.defaultMaxNew;
     params.stopIds      = stopIds;
+    // 5.34.15 — prefix-reuse scope: one customer never reuses (or can time)
+    // another customer's cached KV. Tenant when set, else the API key.
+    {
+        const std::string& tenant = core::security::ScopedTenant::active();
+        const std::string& keyId  = core::security::ScopedTenant::activeKeyId();
+        params.cacheScope = !tenant.empty() ? "t:" + tenant
+                          : !keyId.empty()  ? "k:" + keyId
+                                            : std::string{};
+    }
 
     // M-PT — server-side length discipline.
     {
