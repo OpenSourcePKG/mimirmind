@@ -1245,3 +1245,11 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   test (temp key, deleted afterwards): key B on key A's system prompt -> cached 0; B's own
   follow-up -> cached 4996 (0.2 s).
 - Not scoped yet: GDN cross-slot store (qwen3.6, not loaded in prod).
+
+## 2026-12-26 00:05 — 5.34.15.1 GDN cross-slot store scoped per customer (commit 0f47081) — GB10 prod
+
+- Binary 361825e1 (prod stays Kolibri-1; the store is only used by GDN models such as qwen3.6).
+  Rollback: `build-cudnn/mimirmind.prodbak_534151d` (= 2c3a5cbe).
+- GPU gate (qwen3.6, maxBatch 2, MIXED_STEP=0): old bin leaked (other key cached 4096), new bin
+  cached 0 across keys, own follow-ups cached 4096 (TTFT 1.6 -> 0.4 s).
+- Live verify: probe 10/10 vs A, multi-turn texts 8/8, 28k follow-up 0.28 s, 0 illegal.
