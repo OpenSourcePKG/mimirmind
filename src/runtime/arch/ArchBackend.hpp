@@ -89,6 +89,11 @@ struct ArchCapabilities {
     bool supportsRaggedSlab = false;
     /// 5.34.37: the slab paths accept FP16 KV caches (half the slab memory).
     bool supportsSlabKvFp16 = false;
+    /// 5.34.15: pure attention on the slab substrate — a slot's KV rows
+    /// [0, n) are its whole sequence state, so a follow-up request sharing
+    /// that prefix can truncate the slab to n and prefill only the tail
+    /// (sliding-window layers mask over linear storage, no ring buffer).
+    bool supportsSlabPrefixResume = false;
 };
 
 /**

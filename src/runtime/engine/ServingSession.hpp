@@ -159,6 +159,11 @@ public:
     void        pruneSlotSsmCkpts(std::size_t slot, std::size_t keepMaxPos);
     void        clearSlotSsmCkpts(std::size_t slot);
 
+    /// 5.34.15 — see InferenceEngine::servingSlabPrefixResume /
+    /// servingResumeSlotKv.
+    [[nodiscard]] bool slabPrefixResume() const noexcept;
+    [[nodiscard]] bool resumeSlotKv(std::size_t slot, std::size_t pos);
+
     /// 5.34.35 — see InferenceEngine::servingKvBytesPerToken /
     /// releaseServingSlotKv. Only the L0 slab path supports them today.
     [[nodiscard]] std::size_t servingKvBytesPerToken() const noexcept;

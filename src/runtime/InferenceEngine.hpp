@@ -664,6 +664,18 @@ public:
     void        pruneSlotSsmCkpts(std::size_t slot, std::size_t keepMaxPos);
     void        clearSlotSsmCkpts(std::size_t slot);
 
+    /// 5.34.15 — warm-slot prefix reuse for pure attention on the slab
+    /// substrate (Kolibri-1). True when the serving substrate is the slab and
+    /// the backend reports `supportsSlabPrefixResume`: then any LCP position is
+    /// a valid resume point (`slotCkptBestPos` returns the LCP itself, no SSM
+    /// checkpoint needed).
+    [[nodiscard]] bool servingSlabPrefixResume() const noexcept;
+    /// Walk `slot`'s slab back to `pos` rows before a warm resume, so the next
+    /// prefill appends at `pos`. False if the slab holds fewer than `pos` rows
+    /// (the caller must not reuse the slot). No-op (true) on the paged pool,
+    /// whose prefill takes the start position explicitly.
+    [[nodiscard]] bool servingResumeSlotKv(std::size_t slot, std::size_t pos);
+
     /// 5.34.35 — KV-token budget support for the ContinuousBatcher. Device
     /// bytes one token row of serving KV takes in one slot; 0 when the active
     /// serving substrate does not support the budget (only the L0 slab path

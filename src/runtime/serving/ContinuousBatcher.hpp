@@ -7,6 +7,7 @@
 #include "runtime/TokenLogprobs.hpp"
 #include "runtime/serving/KvTokenBudget.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -171,6 +172,12 @@ public:
     /// slot; already-produced tokens stay in the handle. Idempotent.
     void cancel(const std::shared_ptr<ServingRequest>& req);
 
+    /// 5.34.15 — drop every warm-resident slot before the next admission (their
+    /// KV was computed under the current weights). Called after a runtime
+    /// weight change (7.7 rune apply/rollback). Thread-safe, non-blocking; the
+    /// worker applies it at the start of its next admission pass.
+    void invalidatePrefixReuse() noexcept;
+
     [[nodiscard]] std::size_t maxBatch()   const noexcept { return _maxBatch; }
     [[nodiscard]] std::size_t maxContext() const noexcept { return _maxContext; }
     [[nodiscard]] std::size_t maxInflight() const noexcept { return _maxInflight; }
@@ -215,6 +222,10 @@ private:
         std::vector<std::int32_t>       stopIds;
         compute::SamplingParams         sampling{};  // 8.19.5, set at submit()
         std::shared_ptr<model::ToolCallConstraint> constraint;  // 8.19.13.2
+        // 5.34.15 — id of the rune set the request runs under (0 = base model).
+        // Part of the warm-slot match key: KV computed under one rune set is
+        // never reused for another. Set per account once 7.19.2 lands.
+        std::uint64_t                   runeSet{0};
     };
 
     struct Slot {
@@ -257,6 +268,7 @@ private:
         bool                            resident{false};
         std::vector<std::int32_t>       residentTokens;
         std::uint64_t                   residentTick{0};   // LRU recency
+        std::uint64_t                   runeSet{0};        // 5.34.15, see Pending
         // Where this slot's prefill begins: 0 for a cold admit; the matched lcp
         // for a warm continuation reuse (so prefillSlot skips [0,lcp), keeps the
         // resident KV+SSM, and does NOT re-zero the recurrence).
@@ -376,7 +388,9 @@ private:
     /// Returns the resident slot to reuse (SIZE_MAX if none) and, via
     /// `outReusePos`, the interior-checkpoint token position to resume from
     /// (0 when no slot matches). See the .cpp for the largest-checkpoint<=LCP rule.
+    /// 5.34.15: only slots resident under the same `runeSet` match.
     [[nodiscard]] std::size_t findWarmSlot(std::span<const std::int32_t> prompt,
+                                           std::uint64_t runeSet,
                                            std::size_t& outReusePos) const;
 
     /// 5.28.1.3 LRU-preserve — pick a free slot for a cold admit: lowest
@@ -481,6 +495,17 @@ private:
     // LRU clock, touched only by the worker thread under `_mtx`.
     bool             _warmSlot{false};
     std::uint64_t    _warmTick{0};
+    // 5.34.15 — the warm-slot pass runs for pure attention on the slab
+    // substrate (Kolibri-1): resume at the LCP itself, no SSM checkpoint.
+    // Opt in via MIMIRMIND_ATTN_WARM_SLOT=1 until the GB10 gates pass.
+    bool             _attnWarmSlot{false};
+    // 5.34.15 — attention warm-slot match floor: a resident slot is reused only
+    // for an LCP of at least this many tokens (a shared chat-template head is
+    // not worth evicting another conversation's history for). Env
+    // MIMIRMIND_ATTN_WARM_MIN_TOKENS, default 256.
+    std::size_t      _attnWarmMinTokens{256};
+    // 5.34.15 — set by invalidatePrefixReuse(), consumed by the worker.
+    std::atomic<bool> _invalidatePrefix{false};
     // 5.28.1.2.b — CROSS-SLOT GDN prefix sharing. When on, a fresh admission can
     // restore a shared prefix (SSM+conv+KV) produced by a now-recycled slot from
     // a global keyed store, prefilling only the divergent tail (the multi-tenant

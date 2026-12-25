@@ -102,6 +102,21 @@ TEST(kv_budget_reclaim_resets_high_water) {
     EXPECT_EQ(b.committed(), std::size_t{0});
 }
 
+// 5.34.15 — warm-slot admit: a resident slot's backed pages count once.
+TEST(kv_budget_fits_on_warm_slot) {
+    KvTokenBudget b(2, 100);
+    b.onAdmit(0, 60); b.onEnd(0, 60);           // warm slot 0 holds 60 rows
+    b.onAdmit(1, 30);                           // slot 1 running, 30 reserved
+    EXPECT_EQ(b.committed(), std::size_t{90});
+    EXPECT_TRUE(b.fitsOn(0, 60));               // covered by its own high-water
+    EXPECT_TRUE(b.fitsOn(0, 70));               // 30 + 70 == 100
+    EXPECT_TRUE(!b.fitsOn(0, 71));              // 30 + 71 > 100
+    EXPECT_TRUE(!b.fitsOn(0, 101));             // above the whole budget
+    EXPECT_TRUE(!b.fitsOn(5, 10));              // out of range
+    KvTokenBudget off(2, 0);
+    EXPECT_TRUE(off.fitsOn(0, 1000));           // disabled budget: always fits
+}
+
 } // namespace
 
 int main() {

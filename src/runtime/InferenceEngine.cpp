@@ -3494,6 +3494,14 @@ void InferenceEngine::clearSlotSsmCkpts(std::size_t slot) {
     }
 }
 
+bool InferenceEngine::servingSlabPrefixResume() const noexcept {
+    return _servingSession != nullptr && _servingSession->slabPrefixResume();
+}
+
+bool InferenceEngine::servingResumeSlotKv(std::size_t slot, std::size_t pos) {
+    return _servingSession == nullptr || _servingSession->resumeSlotKv(slot, pos);
+}
+
 std::size_t InferenceEngine::servingKvBytesPerToken() const noexcept {
     return _servingSession == nullptr ? 0
                                       : _servingSession->servingKvBytesPerToken();

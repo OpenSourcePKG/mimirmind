@@ -105,12 +105,19 @@ public:
      *
      * `sb` is caller-owned block scratch sized for `maxT >= capacity()`.
      * Throws if `tokens.size() > capacity()` or `outTokens.size() != nSeq`.
+     *
+     * 5.34.15 — `holes` (empty, or one flag per slot): a non-zero flag marks an
+     * idle slot inside the active prefix. Hole rows are left out of the forward
+     * entirely: their slab is neither written nor advanced (a warm-resident
+     * slot keeps its prefix rows, an idle slot never grows past its context
+     * cap) and their `outTokens[i]` is 0.
      */
     void step(std::span<const std::int32_t>        tokens,
               std::span<std::int32_t>              outTokens,
               BlockBuffers&                        sb,
               SlotSampling&                        sampling,
-              std::vector<runtime::TokenLogprobs>* outLp = nullptr);
+              std::vector<runtime::TokenLogprobs>* outLp = nullptr,
+              std::span<const std::uint8_t>        holes = {});
 
     /**
      * Prefill (or extend) slot `slot`'s slab with a `tokens.size()`-token
@@ -149,6 +156,10 @@ public:
      * when requested); otherwise writes -1. Commits every chunk.
      * `sb` is caller-owned block scratch sized for `maxT >= sum(chunk sizes)`;
      * the sum must also be `<= maxPrefillT()`.
+     *
+     * 5.34.15 — `holes` (empty, or one flag per entry of `chunks`): a non-zero
+     * flag marks an idle slot's dummy row. It is left out of the forward: the
+     * slab is not reset, written or advanced, and `outFirstTok[s]` is -1.
      */
     void prefillRagged(std::size_t                                    firstSlot,
                        std::span<const std::span<const std::int32_t>> chunks,
@@ -157,7 +168,8 @@ public:
                        bool                                           produceToken,
                        std::span<std::int32_t>                        outFirstTok,
                        SlotSampling&                                  sampling,
-                       std::vector<runtime::TokenLogprobs>*           outLp = nullptr);
+                       std::vector<runtime::TokenLogprobs>*           outLp = nullptr,
+                       std::span<const std::uint8_t>                  holes = {});
 
     [[nodiscard]] std::size_t capacity()    const noexcept { return _capacity; }
     [[nodiscard]] std::size_t maxPrefillT() const noexcept { return _maxPrefillT; }
@@ -185,6 +197,8 @@ private:
     std::vector<std::int32_t>  _raggedTok;    // flattened ragged input tokens
     std::vector<std::size_t>   _raggedT;      // per-slot row counts
     std::vector<KvCache*>      _raggedCaches; // per-slot caches
+    std::vector<std::size_t>   _liveIdx;      // 5.34.15: non-hole entry -> input index
+    std::vector<std::int32_t>  _liveTok;      // 5.34.15: compacted decode tokens
 
     // Host staging.
     std::vector<float>    _hostLogits; // [capacity * vocabLm]

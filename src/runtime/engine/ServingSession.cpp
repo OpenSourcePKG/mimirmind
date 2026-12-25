@@ -53,6 +53,17 @@ namespace {
     return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
 }
 
+// 5.34.15 — slab substrate: leave idle hole rows out of the batched forward
+// (no KV row written, slab not advanced). Default ON; MIMIRMIND_SLAB_HOLE_SKIP=0
+// restores the old behaviour (every slot of the active prefix is stepped).
+[[nodiscard]] bool slabHoleSkipEnabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("MIMIRMIND_SLAB_HOLE_SKIP");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 [[nodiscard]] KvDtype servingKvDtypeFromEnv() noexcept {
     // 5.16 FP8/E4M3 capacity tier takes precedence over the 5.14 FP16 tier
     // when both are set (FP8 is the deeper ~4× KV-memory drop). Both default
@@ -500,6 +511,7 @@ struct L0ServingState {
     std::optional<BlockBuffers>                 prefillSb;  // maxT = prefillChunk
 
     std::vector<std::int32_t> stepTokens;   // [maxBatch] decode input staging
+    std::vector<std::uint8_t> stepHoles;    // 5.34.15 [maxBatch] idle-row flags
 
     // Per-slot sampling / penalties / tool grammar / logprobs (8.19.5.1).
     serving::SlotSampling sampling;
@@ -1428,6 +1440,10 @@ void ServingSession::stepServing(
         if (outTokens.size() != nSeq) {
             throw std::runtime_error("stepServing: outTokens size != steps size");
         }
+        // 5.34.15 — idle hole rows stay out of the slab forward (no KV row
+        // written, slab not advanced) unless MIMIRMIND_SLAB_HOLE_SKIP=0.
+        _l0->stepHoles.assign(nSeq, 0);
+        bool anyHole = false;
         for (std::size_t i = 0; i < nSeq; ++i) {
             if (steps[i].slot != i) {
                 throw std::runtime_error(
@@ -1435,10 +1451,16 @@ void ServingSession::stepServing(
                     "contiguous prefix (steps[i].slot == i)");
             }
             _l0->stepTokens[i] = steps[i].token;
+            if (steps[i].hole && slabHoleSkipEnabled()) {
+                _l0->stepHoles[i] = 1;
+                anyHole           = true;
+            }
         }
         _l0->stepper->step(
             std::span<const std::int32_t>{_l0->stepTokens.data(), nSeq},
-            outTokens, *_l0->decodeSb, _l0->sampling, outLp);
+            outTokens, *_l0->decodeSb, _l0->sampling, outLp,
+            anyHole ? std::span<const std::uint8_t>{_l0->stepHoles}
+                    : std::span<const std::uint8_t>{});
         return;
     }
     if (_state == nullptr) {
@@ -1601,7 +1623,9 @@ void ServingSession::runVarlenPrefill(
             throw std::runtime_error("runVarlenPrefill: slot run out of range");
         }
         _l0->stepper->prefillRagged(firstSlot, chunks, startPositions, *_l0->prefillSb,
-                                    produceToken, outFirstTok, _l0->sampling, outLp);
+                                    produceToken, outFirstTok, _l0->sampling, outLp,
+                                    slabHoleSkipEnabled() ? holeRows
+                                                          : std::span<const std::uint8_t>{});
         return;
     }
     if (_state == nullptr) {
@@ -1823,6 +1847,14 @@ std::int32_t ServingSession::prefillSlot(
         // the slab's current length (== startPos for sequential prefill).
         if (startPos == 0) {
             _l0->slab->resetSlot(slot);
+        }
+        // 5.34.15: a warm resume truncated the slab to startPos first; any
+        // mismatch would append at the wrong position.
+        if (_l0->slab->slot(slot).length() != startPos) {
+            throw std::runtime_error(
+                "prefillSlot: slot " + std::to_string(slot) + " start " +
+                std::to_string(startPos) + " != slab length " +
+                std::to_string(_l0->slab->slot(slot).length()));
         }
         return _l0->stepper->prefillSlot(slot, tokens, *_l0->prefillSb,
                                          produceToken, _l0->sampling, outLp);
@@ -2612,10 +2644,39 @@ void ServingSession::captureSlotSsmCkpt(std::size_t slot, std::size_t pos) {
 
 std::size_t ServingSession::slotCkptBestPos(std::size_t slot,
                                             std::size_t lcp) const {
+    // 5.34.15 — pure attention on the slab: KV rows [0, lcp) are the whole
+    // sequence state, so the LCP itself is the resume point.
+    if (slabPrefixResume()) {
+        return (slot < _l0->slab->capacity() &&
+                lcp <= _l0->slab->slot(slot).length()) ? lcp : 0;
+    }
     if (_state == nullptr) {
         return 0;
     }
     return _state->ckptRing.bestPos(slot, lcp);
+}
+
+bool ServingSession::slabPrefixResume() const noexcept {
+    // Needs the hole skip: without it idle slots are stepped (and reset by the
+    // fold's dummy rows), which overwrites a resident slot's prefix rows.
+    return _l0 != nullptr && _l0->slab != nullptr && _e.backend() != nullptr &&
+           _e.backend()->capabilities().supportsSlabPrefixResume &&
+           slabHoleSkipEnabled();
+}
+
+bool ServingSession::resumeSlotKv(std::size_t slot, std::size_t pos) {
+    if (_l0 == nullptr || _l0->slab == nullptr) {
+        return true;   // paged pool: prefill takes the start position explicitly
+    }
+    if (slot >= _l0->slab->capacity()) {
+        return false;
+    }
+    KvCache& cache = _l0->slab->slot(slot);
+    if (pos > cache.length()) {
+        return false;
+    }
+    cache.truncate(pos);
+    return true;
 }
 
 void ServingSession::restoreSlotSsmCkptAtPos(std::size_t slot, std::size_t pos) {

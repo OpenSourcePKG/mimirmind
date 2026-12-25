@@ -730,6 +730,7 @@ ArchCapabilities Kolibri1Backend::computeCapabilities() const {
     caps.lmHeadExact           = true;   // BF16 lm_head (checkpoint dtype), F32 activations
     caps.supportsRaggedSlab    = true;   // 5.34.36 runBlockRagged (slab fold)
     caps.supportsSlabKvFp16    = true;   // 5.34.37 FP16 slab KV (staged commit)
+    caps.supportsSlabPrefixResume = true;   // 5.34.15 warm-slot prefix reuse
     return caps;
 }
 

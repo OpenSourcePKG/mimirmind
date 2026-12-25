@@ -120,6 +120,22 @@ public:
         return p;
     }
 
+    /// 5.34.15 — would a request that writes up to `need` rows fit on the free
+    /// `slot` (a warm-resident slot whose pages are already backed) without
+    /// exceeding the budget? Disabled budget: always true.
+    [[nodiscard]] bool fitsOn(std::size_t slot, std::size_t need) const noexcept {
+        if (!enabled()) {
+            return true;
+        }
+        if (slot >= _slots.size() || need > _budget) {
+            return false;
+        }
+        const Slot&       s   = _slots[slot];
+        const std::size_t cur = std::max(s.highWater, s.reserve);
+        const std::size_t nxt = std::max(s.highWater, need);
+        return committed() - cur + nxt <= _budget;
+    }
+
     /// A request that writes up to `need` rows starts on `slot`.
     void onAdmit(std::size_t slot, std::size_t need) noexcept {
         if (slot < _slots.size()) {

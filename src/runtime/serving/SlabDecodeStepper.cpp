@@ -163,36 +163,63 @@ void SlabDecodeStepper::step(std::span<const std::int32_t>        tokens,
                              std::span<std::int32_t>              outTokens,
                              BlockBuffers&                        sb,
                              SlotSampling&                        sampling,
-                             std::vector<runtime::TokenLogprobs>* outLp) {
-    const std::size_t nSeq = tokens.size();
-    if (nSeq == 0) {
+                             std::vector<runtime::TokenLogprobs>* outLp,
+                             std::span<const std::uint8_t>        holes) {
+    const std::size_t nSlots = tokens.size();
+    if (nSlots == 0) {
         return;
     }
-    if (nSeq > _capacity) {
+    if (nSlots > _capacity) {
         throw std::out_of_range(
-            "SlabDecodeStepper::step: nSeq " + std::to_string(nSeq) +
+            "SlabDecodeStepper::step: nSeq " + std::to_string(nSlots) +
             " > capacity " + std::to_string(_capacity));
     }
-    if (outTokens.size() != nSeq) {
+    if (outTokens.size() != nSlots) {
         throw std::invalid_argument(
             "SlabDecodeStepper::step: outTokens size != tokens size");
     }
+    if (!holes.empty() && holes.size() != nSlots) {
+        throw std::invalid_argument(
+            "SlabDecodeStepper::step: holes size != tokens size");
+    }
+
+    // 5.34.15 — leave idle hole rows out of the forward: compact the live
+    // rows to [0, nSeq). A hole's slab is not written or advanced, so a
+    // warm-resident slot keeps its prefix and an idle slot cannot grow past
+    // its context cap (each dummy step used to append one row).
+    _slab.activeSlotCaches(nSlots, _caches);
+    _liveIdx.clear();
+    _liveTok.clear();
+    for (std::size_t i = 0; i < nSlots; ++i) {
+        if (!holes.empty() && holes[i] != 0) {
+            outTokens[i] = 0;
+            continue;
+        }
+        _liveIdx.push_back(i);
+        _liveTok.push_back(tokens[i]);
+        _caches[_liveIdx.size() - 1] = _caches[i];
+    }
+    const std::size_t nSeq = _liveIdx.size();
+    if (nSeq == 0) {
+        return;
+    }
+    _caches.resize(nSeq);
 
     float* const xBuf   = _xBuf.as<float>();
     float* const normBuf = _normBuf.as<float>();
     float* const logits = _logits.as<float>();
 
-    // Row-parallel embedding lookup for the nSeq input tokens.
+    // Row-parallel embedding lookup for the nSeq live input tokens.
     compute::embeddingLookup(_w.tokEmb->type, _w.tokEmb->usmPtr,
-                             _dims.dModel, _dims.vocabEmb, tokens, xBuf);
+                             _dims.dModel, _dims.vocabEmb,
+                             std::span<const std::int32_t>{_liveTok}, xBuf);
     if (_dims.scaleEmbedding) {
         _ops.mulScalarAsync(xBuf, _embedScale, nSeq * _dims.dModel);
     }
 
-    // Per-slot KvCache span for the active prefix. Each slab sits at its
-    // own length (== its decode position), so runBlockBatched writes the
-    // new K/V row at that length and attention reads [0, length()+1).
-    _slab.activeSlotCaches(nSeq, _caches);
+    // Per-slot KvCache span for the live rows. Each slab sits at its own
+    // length (== its decode position), so runBlockBatched writes the new K/V
+    // row at that length and attention reads [0, length()+1).
     const std::span<KvCache* const> caches{_caches};
 
     for (std::size_t b = 0; b < _dims.blockCount; ++b) {
@@ -229,11 +256,12 @@ void SlabDecodeStepper::step(std::span<const std::int32_t>        tokens,
 
     // Per-slot selection (8.19.5.1): sampling params, penalties, tool grammar,
     // logprobs. Greedy requests with neutral penalties stay a plain argmax.
-    for (std::size_t i = 0; i < nSeq; ++i) {
+    for (std::size_t j = 0; j < nSeq; ++j) {
+        const std::size_t       i  = _liveIdx[j];
         runtime::TokenLogprobs* lp =
             (outLp != nullptr && i < outLp->size()) ? &(*outLp)[i] : nullptr;
         outTokens[i] = sampling.select(
-            i, std::span<float>(_hostLogits.data() + i * _dims.vocabLm, _dims.vocabLm), lp);
+            i, std::span<float>(_hostLogits.data() + j * _dims.vocabLm, _dims.vocabLm), lp);
     }
 }
 
@@ -245,39 +273,60 @@ void SlabDecodeStepper::prefillRagged(
         bool                                           produceToken,
         std::span<std::int32_t>                        outFirstTok,
         SlotSampling&                                  sampling,
-        std::vector<runtime::TokenLogprobs>*           outLp) {
-    const std::size_t N = chunks.size();
-    if (N == 0) {
+        std::vector<runtime::TokenLogprobs>*           outLp,
+        std::span<const std::uint8_t>                  holes) {
+    const std::size_t nIn = chunks.size();
+    if (nIn == 0) {
         return;
     }
     if (!_backend.capabilities().supportsRaggedSlab) {
         throw std::runtime_error(
             "SlabDecodeStepper::prefillRagged: backend has no ragged slab forward");
     }
-    if (startPositions.size() != N || outFirstTok.size() != N) {
+    if (startPositions.size() != nIn || outFirstTok.size() != nIn) {
         throw std::invalid_argument("SlabDecodeStepper::prefillRagged: span length mismatch");
     }
-    if (firstSlot + N > _capacity) {
+    if (!holes.empty() && holes.size() != nIn) {
+        throw std::invalid_argument("SlabDecodeStepper::prefillRagged: holes size mismatch");
+    }
+    if (firstSlot + nIn > _capacity) {
         throw std::out_of_range("SlabDecodeStepper::prefillRagged: slot run out of range");
+    }
+
+    // 5.34.15 — hole entries (idle slots' dummy rows) are left out of the
+    // forward: their slab is not reset, written or advanced, so a warm-resident
+    // slot below the highest live slot keeps its prefix rows.
+    _liveIdx.clear();
+    for (std::size_t e = 0; e < nIn; ++e) {
+        if (!holes.empty() && holes[e] != 0) {
+            outFirstTok[e] = -1;
+            continue;
+        }
+        _liveIdx.push_back(e);
+    }
+    const std::size_t N = _liveIdx.size();
+    if (N == 0) {
+        return;
     }
 
     _raggedTok.clear();
     _raggedT.assign(N, 0);
     _raggedCaches.assign(N, nullptr);
     for (std::size_t s = 0; s < N; ++s) {
-        const std::size_t T = chunks[s].size();
+        const std::size_t e = _liveIdx[s];
+        const std::size_t T = chunks[e].size();
         if (T == 0) {
             throw std::invalid_argument("SlabDecodeStepper::prefillRagged: empty chunk");
         }
-        const std::size_t slot = firstSlot + s;
-        if (startPositions[s] == 0) {
+        const std::size_t slot = firstSlot + e;
+        if (startPositions[e] == 0) {
             _slab.resetSlot(slot);
         }
         KvCache& cache = _slab.slot(slot);
-        if (cache.length() != startPositions[s]) {
+        if (cache.length() != startPositions[e]) {
             throw std::runtime_error(
                 "SlabDecodeStepper::prefillRagged: slot " + std::to_string(slot) +
-                " start " + std::to_string(startPositions[s]) +
+                " start " + std::to_string(startPositions[e]) +
                 " != slab length " + std::to_string(cache.length()));
         }
         if (cache.length() + T > cache.maxSeq()) {
@@ -286,7 +335,7 @@ void SlabDecodeStepper::prefillRagged(
         }
         _raggedT[s]      = T;
         _raggedCaches[s] = &cache;
-        _raggedTok.insert(_raggedTok.end(), chunks[s].begin(), chunks[s].end());
+        _raggedTok.insert(_raggedTok.end(), chunks[e].begin(), chunks[e].end());
     }
     const std::size_t R = _raggedTok.size();
     if (R > _maxPrefillT) {
@@ -324,7 +373,7 @@ void SlabDecodeStepper::prefillRagged(
     if (!produceToken) {
         _ops.flush();
         for (std::size_t s = 0; s < N; ++s) {
-            outFirstTok[s] = -1;
+            outFirstTok[_liveIdx[s]] = -1;
         }
         return;
     }
@@ -351,10 +400,11 @@ void SlabDecodeStepper::prefillRagged(
     _ops.flush();
     _ops.readbackToHost(_hostLogits.data(), logits, N * _dims.vocabLm * sizeof(float));
     for (std::size_t s = 0; s < N; ++s) {
+        const std::size_t       e  = _liveIdx[s];
         runtime::TokenLogprobs* lp =
-            (outLp != nullptr && s < outLp->size()) ? &(*outLp)[s] : nullptr;
-        outFirstTok[s] = sampling.select(
-            firstSlot + s,
+            (outLp != nullptr && e < outLp->size()) ? &(*outLp)[e] : nullptr;
+        outFirstTok[e] = sampling.select(
+            firstSlot + e,
             std::span<float>(_hostLogits.data() + s * _dims.vocabLm, _dims.vocabLm), lp);
     }
 }

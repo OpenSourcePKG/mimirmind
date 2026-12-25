@@ -174,6 +174,22 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
         _warmSlot = (std::atol(wc) > 0) && _engine.backendNeedsSsmScratch() &&
                     _prefillChunk > 0;
     }
+    // 5.34.15 — the same warm-slot pass for pure attention on the slab
+    // (Kolibri-1): the slot's KV rows [0, lcp) are its whole state, so the
+    // resume point is the LCP itself and the slab is truncated to it. Opt in
+    // via MIMIRMIND_ATTN_WARM_SLOT=1 until the GB10 gates pass (parity incl.
+    // SWA, no cross-request bleed, memory soak, conc32 not regressed).
+    if (const char* aw = std::getenv("MIMIRMIND_ATTN_WARM_SLOT")) {
+        _attnWarmSlot = (std::atol(aw) > 0) && !_engine.backendNeedsSsmScratch() &&
+                        _engine.servingSlabPrefixResume() && _prefillChunk > 0;
+    }
+    if (_attnWarmSlot) {
+        _warmSlot = true;
+        if (const char* mt = std::getenv("MIMIRMIND_ATTN_WARM_MIN_TOKENS")) {
+            const long v = std::atol(mt);
+            if (v > 0) _attnWarmMinTokens = static_cast<std::size_t>(v);
+        }
+    }
     // 5.28.1.2.b — cross-slot prefix sharing. DEFAULT ON for GDN/SSM backends with
     // chunked prefill (gates green 2026-09-21: correctness + memory-bounded + RAG
     // ~50% TTFT). Same precondition as the warm-slot path. Opt out via
@@ -225,13 +241,14 @@ ContinuousBatcher::ContinuousBatcher(InferenceEngine& engine,
                 "ContinuousBatcher: started (maxBatch={} maxContext={} "
                 "maxInflight={} maxInflightPerTenant={} eosId={} prefillChunk={} "
                 "mixedBatchPrefill={} mixedStep={} mixedStepPressureGate={} "
-                "prefillMaxRows={} gdnWarmSlot={} thinkBudget={} "
+                "prefillMaxRows={} gdnWarmSlot={} attnWarmSlot={} thinkBudget={} "
                 "prefillInterleave={} interleaveFold={})",
                 maxBatch, maxContext, _maxInflight,
                 _maxInflightPerTenant, eosId, _prefillChunk,
                 _mixedBatchPrefill ? 1 : 0, _mixedStep ? 1 : 0,
                 (_mixedStep && _mixedStepPressureGate) ? 1 : 0, _prefillMaxRows,
-                _warmSlot ? 1 : 0, _thinkBudget,
+                (_warmSlot && !_attnWarmSlot) ? 1 : 0, _attnWarmSlot ? 1 : 0,
+                _thinkBudget,
                 _prefillInterleave ? _interleaveTokens : 0, _interleaveFold ? 1 : 0);
 }
 
@@ -332,8 +349,9 @@ void ContinuousBatcher::initKvBudget(std::size_t freeBeforeBytes) {
     if (bpt == 0) {
         return;   // substrate without budget support (paged pool / no slab)
     }
-    if (_warmSlot || _xslot) {
-        // The warm / cross-slot admission passes do not book the budget yet.
+    if (_xslot || (_warmSlot && !_attnWarmSlot)) {
+        // The cross-slot pass and the GDN warm pass do not book the budget
+        // (5.34.15 books it for the slab warm pass).
         MM_LOG_WARN("serving", "KV budget: off (warm-slot / cross-slot reuse active)");
         return;
     }
@@ -547,7 +565,8 @@ void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
 }
 
 std::size_t ContinuousBatcher::findWarmSlot(
-        std::span<const std::int32_t> prompt, std::size_t& outReusePos) const {
+        std::span<const std::int32_t> prompt, std::uint64_t runeSet,
+        std::size_t& outReusePos) const {
     outReusePos = 0;
     if (!_warmSlot || prompt.empty()) {
         return std::numeric_limits<std::size_t>::max();
@@ -562,10 +581,26 @@ std::size_t ContinuousBatcher::findWarmSlot(
     std::size_t best = std::numeric_limits<std::size_t>::max();
     std::size_t bestPos = 0;
     std::uint64_t bestTick = 0;
+    bool bestCont = false;
     std::size_t residentCount = 0, diagBestLcp = 0;
+    // 5.34.15 — attention warm slots: a match that is not a continuation of the
+    // slot's own conversation (the new prompt diverges well before the end of
+    // the resident prompt) would overwrite that conversation's history. Allow
+    // it only when no cold free slot is left; continuations always win.
+    constexpr std::size_t kContSlack = 64;   // generation-prompt / BPE tail
+    bool coldFree = false;
+    if (_attnWarmSlot) {
+        for (const Slot& o : _slots) {
+            if (!o.occupied && !o.resident) {
+                coldFree = true;
+                break;
+            }
+        }
+    }
     for (std::size_t i = 0; i < _slots.size(); ++i) {
         const Slot& s = _slots[i];
-        if (!s.resident || s.occupied) {
+        // 5.34.15: KV computed under another rune set is never reused.
+        if (!s.resident || s.occupied || s.runeSet != runeSet) {
             continue;
         }
         ++residentCount;
@@ -585,15 +620,28 @@ std::size_t ContinuousBatcher::findWarmSlot(
         if (pos == 0 || pos >= prompt.size()) {
             continue;   // no usable interior checkpoint <= LCP
         }
-        if (pos > bestPos || (pos == bestPos && s.residentTick > bestTick)) {
+        bool cont = true;
+        if (_attnWarmSlot) {
+            if (pos < _attnWarmMinTokens) {
+                continue;   // only a shared template head: not worth a reuse
+            }
+            cont = lcp + kContSlack >= rl;
+            if (!cont && coldFree) {
+                continue;   // keep the other conversation; a cold slot is free
+            }
+        }
+        const bool better = (cont != bestCont) ? cont
+                          : (pos > bestPos || (pos == bestPos && s.residentTick > bestTick));
+        if (best == std::numeric_limits<std::size_t>::max() || better) {
             best     = i;
             bestPos  = pos;
             bestTick = s.residentTick;
+            bestCont = cont;
         }
     }
     if (best == std::numeric_limits<std::size_t>::max() && residentCount > 0) {
         MM_LOG_INFO("serving",
-                    "GDN warm-slot MISS: {} resident slot(s), best LCP {} tok "
+                    "warm-slot MISS: {} resident slot(s), best LCP {} tok "
                     "(new prompt {} tok) — no usable interior checkpoint, cold prefill",
                     residentCount, diagBestLcp, prompt.size());
     }
@@ -791,6 +839,11 @@ bool ContinuousBatcher::atCapacityForTenant(std::string_view tenantId) const {
         return false;
     }
     return inflightForTenant(tenantId) >= _maxInflightPerTenant;
+}
+
+void ContinuousBatcher::invalidatePrefixReuse() noexcept {
+    _invalidatePrefix.store(true, std::memory_order_release);
+    _cv.notify_all();
 }
 
 void ContinuousBatcher::cancel(const std::shared_ptr<ServingRequest>& req) {
@@ -1884,6 +1937,16 @@ void ContinuousBatcher::workerLoop() {
             // iteration so a burst does not prefill all slots (serial, batch=1)
             // before any decode step runs — interleaves decode with prefill.
             std::size_t admitted = 0;
+            // 5.34.15 — weights changed (rune apply/rollback): no resident KV
+            // may be reused. Live requests are the caller's to quiesce.
+            if (_invalidatePrefix.exchange(false, std::memory_order_acq_rel)) {
+                for (std::size_t i = 0; i < _slots.size(); ++i) {
+                    if (!_slots[i].occupied && _slots[i].resident) {
+                        evictResidentKv(i);
+                    }
+                }
+                MM_LOG_INFO("serving", "warm-slot: resident prefixes invalidated");
+            }
             reclaimIdleKv();   // 5.21.29: idle slots give their blocks back
 
             // 5.28.1.3 — warm-slot pass FIRST: route a continuation back to a
@@ -2200,16 +2263,31 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                      it != _waiting.end() &&
                      (_admitPerIter == 0 || admitted < _admitPerIter); ) {
                     std::size_t reusePos = 0;
-                    std::size_t ws = findWarmSlot(it->prompt, reusePos);
+                    std::size_t ws = findWarmSlot(it->prompt, it->runeSet, reusePos);
                     if (ws == std::numeric_limits<std::size_t>::max()) {
                         ++it;
                         continue;
                     }
                     ws = compactSlot(ws);   // 5.21.30: resident moves down, no copy
                     Slot& s = _slots[ws];
+                    const std::size_t need = kvNeed(it->prompt.size(), it->maxNew);
+                    // 5.34.15: the slab KV-token budget — the slot's backed rows
+                    // count once; over budget -> the cold pass decides (reclaim
+                    // or wait).
+                    if (!_kvBudget.fitsOn(ws, need)) {
+                        ++it;
+                        continue;
+                    }
                     // 5.21.29: the continuation's blocks first (the slot keeps its
                     // resident prefix); short pool -> it waits for the cold pass.
-                    if (!reserveSlotKvForAdmit(ws, kvNeed(it->prompt.size(), it->maxNew))) {
+                    if (!reserveSlotKvForAdmit(ws, need)) {
+                        ++it;
+                        continue;
+                    }
+                    // 5.34.15: walk the slab back to the resume point so the
+                    // prefill appends at reusePos (no-op on the paged pool).
+                    if (!_engine.servingResumeSlotKv(ws, reusePos)) {
+                        evictResidentKv(ws);
                         ++it;
                         continue;
                     }
@@ -2241,7 +2319,11 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                     s.sampling       = it->sampling;
                     s.constraint     = it->constraint;
                     s.prefillStart = reusePos;   // resume from the interior checkpoint
+                    s.runeSet      = it->runeSet;
                     s.admitAt      = std::chrono::steady_clock::now();
+                    if (_kvBudget.enabled()) {
+                        _kvBudget.onAdmit(ws, need);   // 5.34.15
+                    }
                     _engine.setServingSlotSampling(
                         ws, it->sampling, std::span<const std::int32_t>(s.prompt));
                     _engine.setServingSlotToolConstraint(ws, it->constraint);
@@ -2251,9 +2333,10 @@ void ContinuousBatcher::admitWarmSlots(std::size_t& admitted,
                     }
                     ++admitted;
                     MM_LOG_INFO("serving",
-                                "GDN warm-slot HIT: slot={} resume@{} tok (LCP {}), "
-                                "prefill only {} new tok (of {}) — KV+SSM resumed",
-                                ws, reusePos, lcp, s.promptLen - reusePos, s.promptLen);
+                                "warm-slot HIT: slot={} resume@{} tok (LCP {}), "
+                                "prefill only {} new tok (of {}) — {} resumed",
+                                ws, reusePos, lcp, s.promptLen - reusePos, s.promptLen,
+                                _attnWarmSlot ? "KV" : "KV+SSM");
                 }
             }
 }
@@ -2312,6 +2395,7 @@ void ContinuousBatcher::admitCrossSlots(std::size_t& admitted,
                     s.sampling       = it->sampling;
                     s.constraint     = it->constraint;
                     s.prefillStart = xpos;   // KV+SSM for [0,xpos) copied in
+                    s.runeSet      = it->runeSet;   // 5.34.15
                     s.admitAt      = std::chrono::steady_clock::now();
                     _engine.setServingSlotSampling(
                         i, it->sampling, std::span<const std::int32_t>(s.prompt));
@@ -2346,11 +2430,23 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                     // wait (FIFO) until a running request ends.
                     const Pending& head = _waiting.front();
                     need = kvNeed(head.prompt.size(), head.maxNew);
+                    // 5.34.15: plan over cold (non-resident) free slots first so
+                    // a warm slot is only given up when nothing else fits.
                     std::vector<std::uint8_t> isFree(_slots.size(), 0);
+                    bool anyResident = false;
                     for (std::size_t k = 0; k < _slots.size(); ++k) {
-                        isFree[k] = _slots[k].occupied ? 0 : 1;
+                        isFree[k] = (_slots[k].occupied || _slots[k].resident) ? 0 : 1;
+                        anyResident = anyResident ||
+                                      (!_slots[k].occupied && _slots[k].resident);
                     }
-                    const auto plan = _kvBudget.plan(need, isFree);
+                    auto plan = _kvBudget.plan(need, isFree);
+                    if (anyResident &&
+                        (plan.slot == KvTokenBudget::kNoSlot || !plan.reclaim.empty())) {
+                        for (std::size_t k = 0; k < _slots.size(); ++k) {
+                            isFree[k] = _slots[k].occupied ? 0 : 1;
+                        }
+                        plan = _kvBudget.plan(need, isFree);
+                    }
                     bool reclaimed = plan.slot != KvTokenBudget::kNoSlot;
                     for (const std::size_t r : plan.reclaim) {
                         const std::size_t hw = _kvBudget.highWater(r);
@@ -2359,6 +2455,9 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                             break;
                         }
                         _kvBudget.onReclaim(r);
+                        if (_slots[r].resident) {
+                            evictResidentKv(r);   // 5.34.15: its KV is gone
+                        }
                         MM_LOG_INFO("serving",
                                     "KV budget: released idle slot {} ({} tokens)",
                                     r, hw);
@@ -2419,6 +2518,7 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                 // history so findWarmSlot never matches this fresh request, and
                 // free the slot's stale interior-checkpoint ring.
                 s.prefillStart = 0;
+                s.runeSet      = p.runeSet;   // 5.34.15
                 s.admitAt      = std::chrono::steady_clock::now();
                 s.resident     = false;
                 s.residentTokens.clear();
