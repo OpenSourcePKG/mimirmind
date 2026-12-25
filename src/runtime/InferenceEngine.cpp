@@ -3540,20 +3540,22 @@ InferenceEngine::ServingKvBlocks InferenceEngine::servingKvBlocks() const noexce
 
 // --- 5.28.1.2.b cross-slot GDN prefix sharing (delegating wrappers) --------
 std::uint64_t InferenceEngine::snapshotSlotToPrefixImage(
-        std::size_t slot, std::size_t pos, const std::int32_t* tokens) {
+        std::size_t slot, std::size_t pos, const std::int32_t* tokens,
+        std::string_view scope) {
     return _servingSession == nullptr
                ? 0
-               : _servingSession->snapshotSlotToPrefixImage(slot, pos, tokens);
+               : _servingSession->snapshotSlotToPrefixImage(slot, pos, tokens, scope);
 }
 
 bool InferenceEngine::lookupPrefixImage(std::span<const std::int32_t> prompt,
                                         std::size_t& outPos,
-                                        std::uint64_t& outPayload) {
+                                        std::uint64_t& outPayload,
+                                        std::string_view scope) {
     outPos = 0;
     outPayload = 0;
     return _servingSession != nullptr &&
            _servingSession->lookupPrefixImage(prompt.data(), prompt.size(),
-                                              outPos, outPayload);
+                                              outPos, outPayload, scope);
 }
 
 bool InferenceEngine::restorePrefixImageToSlot(std::size_t slot,

@@ -198,11 +198,15 @@ public:
     /// `acquire/releasePrefixImage` refcount-pin an entry for a live slot's
     /// lifetime so it survives LRU eviction. All device copies queue on the compute
     /// stream; no-op on the L0 slab path / when xslot is off.
+    /// 5.34.15.1: `scope` isolates entries per customer + rune set — an image is
+    /// only ever restored for a request of the same scope.
     std::uint64_t snapshotSlotToPrefixImage(std::size_t slot, std::size_t pos,
-                                            const std::int32_t* tokens);
+                                            const std::int32_t* tokens,
+                                            std::string_view scope = {});
     bool        lookupPrefixImage(const std::int32_t* prompt,
                                   std::size_t promptLen, std::size_t& outPos,
-                                  std::uint64_t& outPayload);
+                                  std::uint64_t& outPayload,
+                                  std::string_view scope = {});
     bool        restorePrefixImageToSlot(std::size_t slot, std::uint64_t payload);
     void        acquirePrefixImage(std::uint64_t payload);
     void        releasePrefixImage(std::uint64_t payload);

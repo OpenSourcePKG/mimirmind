@@ -393,6 +393,12 @@ private:
     /// Returns the resident slot to reuse (SIZE_MAX if none) and, via
     /// `outReusePos`, the interior-checkpoint token position to resume from
     /// (0 when no slot matches). See the .cpp for the largest-checkpoint<=LCP rule.
+    /// 5.34.15.1 — isolation key for the GDN cross-slot prefix store: customer
+    /// scope + rune set. An image is restored only for a request of the same key.
+    [[nodiscard]] static std::string reuseScope(std::string_view cacheScope,
+                                                std::uint64_t runeSet);
+    [[nodiscard]] std::string slotReuseScope(std::size_t slot) const;
+
     /// 5.34.15: only slots resident under the same `runeSet` AND the same
     /// customer `cacheScope` match.
     [[nodiscard]] std::size_t findWarmSlot(std::span<const std::int32_t> prompt,

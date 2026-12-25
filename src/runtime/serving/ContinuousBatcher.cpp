@@ -564,6 +564,19 @@ void ContinuousBatcher::retireSlot(std::size_t slot, bool keepWarm) {
     }
 }
 
+std::string ContinuousBatcher::reuseScope(std::string_view cacheScope,
+                                          std::uint64_t runeSet) {
+    std::string k{cacheScope};
+    k += '#';
+    k += std::to_string(runeSet);
+    return k;
+}
+
+std::string ContinuousBatcher::slotReuseScope(std::size_t slot) const {
+    const Slot& s = _slots[slot];
+    return reuseScope(s.cacheScope, s.runeSet);
+}
+
 std::size_t ContinuousBatcher::findWarmSlot(
         std::span<const std::int32_t> prompt, std::uint64_t runeSet,
         std::string_view cacheScope, std::size_t& outReusePos) const {
@@ -936,7 +949,8 @@ void ContinuousBatcher::prefillSlotAdmitted(std::size_t slot) {
             // keeps the store's working set = distinct prefixes, not prefixes x
             // boundaries (bench 09-21: caching every boundary blew the LRU cap).
             if (_xslot && (p + t) == xslotDeepest && xslotDeepest > 0) {
-                _engine.snapshotSlotToPrefixImage(slot, xslotDeepest, prompt.data());
+                _engine.snapshotSlotToPrefixImage(slot, xslotDeepest, prompt.data(),
+                                                  slotReuseScope(slot));
             }
         }
     } catch (const std::exception& ex) {
@@ -1116,7 +1130,8 @@ std::size_t ContinuousBatcher::advanceSlotPrefill(std::size_t slot, std::size_t 
                 _engine.captureSlotSsmCkpt(slot, p);
             }
             if (_xslot && p == xslotDeepest && xslotDeepest > 0) {
-                _engine.snapshotSlotToPrefixImage(slot, xslotDeepest, prompt.data());
+                _engine.snapshotSlotToPrefixImage(slot, xslotDeepest, prompt.data(),
+                                                  slotReuseScope(slot));
             }
         }
     } catch (const std::exception& ex) {
@@ -1171,7 +1186,8 @@ void ContinuousBatcher::checkpointPendingSlot(std::size_t slot, std::size_t pos,
     const std::size_t deepest = (L / C) * C;
     if (_xslot && deepest > 0 && pos == deepest) {
         // Deferred LRU frees drain after the next flushed forward.
-        _engine.snapshotSlotToPrefixImage(slot, deepest, prompt.data());
+        _engine.snapshotSlotToPrefixImage(slot, deepest, prompt.data(),
+                                          slotReuseScope(slot));
     }
 }
 
@@ -2353,7 +2369,8 @@ void ContinuousBatcher::admitCrossSlots(std::size_t& admitted,
                      (_admitPerIter == 0 || admitted < _admitPerIter); ) {
                     std::size_t   xpos = 0;
                     std::uint64_t xpid = 0;
-                    if (!_engine.lookupPrefixImage(it->prompt, xpos, xpid) ||
+                    if (!_engine.lookupPrefixImage(it->prompt, xpos, xpid,
+                                                   reuseScope(it->cacheScope, it->runeSet)) ||
                         xpos == 0 || xpos >= it->prompt.size()) {
                         ++it;
                         continue;   // no usable cross-slot prefix -> cold loop

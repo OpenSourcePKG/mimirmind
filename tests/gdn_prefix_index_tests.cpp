@@ -183,6 +183,31 @@ TEST(gdn_prefix_index_byte_budget_respects_pins) {
     EXPECT_EQ(idx.bytes(), std::size_t{100});
 }
 
+// 5.34.15.1 — the same tokens under two isolation scopes (customers) are two
+// independent entries; a lookup never returns another scope's image.
+TEST(gdn_prefix_index_scope_isolates_customers) {
+    GdnPrefixIndex idx(B, /*maxEntries=*/0);
+    const auto prefix = seq(4000, B);
+    std::vector<GdnPrefixIndex::PayloadId> ev;
+    idx.insert(prefix.data(), B, /*payload=*/11, /*bytes=*/0, ev, "t:alpha#0");
+    EXPECT_TRUE(ev.empty());
+
+    auto prompt = seq(4000, B + 8);
+    EXPECT_TRUE(!idx.lookup(prompt.data(), prompt.size(), "t:beta#0").found);
+    EXPECT_TRUE(!idx.lookup(prompt.data(), prompt.size()).found);       // unscoped
+    EXPECT_TRUE(!idx.lookup(prompt.data(), prompt.size(), "t:alpha#7").found); // rune set
+    const auto own = idx.lookup(prompt.data(), prompt.size(), "t:alpha#0");
+    EXPECT_TRUE(own.found);
+    EXPECT_EQ(own.payload, GdnPrefixIndex::PayloadId{11});
+
+    // Same prefix for another customer is stored, not deduplicated away.
+    idx.insert(prefix.data(), B, /*payload=*/12, /*bytes=*/0, ev, "t:beta#0");
+    EXPECT_TRUE(ev.empty());
+    EXPECT_EQ(idx.size(), std::size_t{2});
+    EXPECT_EQ(idx.lookup(prompt.data(), prompt.size(), "t:beta#0").payload,
+              GdnPrefixIndex::PayloadId{12});
+}
+
 } // namespace
 
 int main() {

@@ -2816,7 +2816,8 @@ bool ServingSession::releaseServingSlotKv(std::size_t slot) {
 // worker thread + one stream keeps them correctly ordered without a stall.
 
 std::uint64_t ServingSession::snapshotSlotToPrefixImage(
-        std::size_t slot, std::size_t pos, const std::int32_t* tokens) {
+        std::size_t slot, std::size_t pos, const std::int32_t* tokens,
+        std::string_view scope) {
     if (_state == nullptr || _state->ssm == nullptr || _state->pool == nullptr ||
         !_state->xstore.xslot || _state->xstore.prefixIndex == nullptr || tokens == nullptr ||
         pos == 0) {
@@ -2895,7 +2896,7 @@ std::uint64_t ServingSession::snapshotSlotToPrefixImage(
     const std::uint64_t pid = st.xstore.nextPayloadId++;
     const std::size_t imgBytes = img.state.bytes() + img.conv.bytes() + img.kv.bytes();
     std::vector<std::uint64_t> evicted;
-    st.xstore.prefixIndex->insert(tokens, pos, pid, imgBytes, evicted);
+    st.xstore.prefixIndex->insert(tokens, pos, pid, imgBytes, evicted, scope);
     // Freeing a device image (an evicted LRU victim OR our own `img` when the
     // prefix was already cached) is an IMMEDIATE host-side free, but the producer
     // fill-copies are queued stream-ordered — freeing a buffer with an in-flight
@@ -2920,13 +2921,14 @@ std::uint64_t ServingSession::snapshotSlotToPrefixImage(
 
 bool ServingSession::lookupPrefixImage(const std::int32_t* prompt,
                                        std::size_t promptLen, std::size_t& outPos,
-                                       std::uint64_t& outPayload) {
+                                       std::uint64_t& outPayload,
+                                       std::string_view scope) {
     outPos = 0;
     outPayload = GdnPrefixIndex::kNone;
     if (_state == nullptr || !_state->xstore.xslot || _state->xstore.prefixIndex == nullptr) {
         return false;
     }
-    const auto hit = _state->xstore.prefixIndex->lookup(prompt, promptLen);
+    const auto hit = _state->xstore.prefixIndex->lookup(prompt, promptLen, scope);
     if (!hit.found || _state->xstore.prefixImages.count(hit.payload) == 0) {
         return false;
     }

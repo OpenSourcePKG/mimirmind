@@ -29,6 +29,8 @@
 #include <cstring>
 #include <limits>
 #include <unordered_map>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace mimirmind::runtime {
@@ -54,22 +56,25 @@ public:
     };
 
     /// Consumer. Returns the largest block-aligned prefix pos (<= promptLen) whose
-    /// cached tokens EXACTLY equal prompt[0,pos). Bumps that entry's LRU. Misses
-    /// (found=false) when no cached prefix matches — the caller then cold-prefills.
-    Hit lookup(const std::int32_t* prompt, std::size_t promptLen) {
+    /// cached tokens EXACTLY equal prompt[0,pos) AND whose isolation `scope`
+    /// equals `scope` (5.34.15.1: customer + rune set; an entry is never served
+    /// to another scope). Bumps that entry's LRU. Misses (found=false) when no
+    /// cached prefix matches — the caller then cold-prefills.
+    Hit lookup(const std::int32_t* prompt, std::size_t promptLen,
+               std::string_view scope = {}) {
         if (prompt == nullptr || promptLen < _blockSize) {
             return {};
         }
         const std::size_t maxPos = (promptLen / _blockSize) * _blockSize;
         for (std::size_t pos = maxPos; pos >= _blockSize; pos -= _blockSize) {
-            const std::uint64_t h = hashTokens(prompt, pos);
+            const std::uint64_t h = hashTokens(prompt, pos, scope);
             const auto it = _byHash.find(h);
             if (it == _byHash.end()) {
                 continue;
             }
             for (const PayloadId pid : it->second) {
                 Entry& e = _entries.at(pid);
-                if (e.tokens.size() == pos &&
+                if (e.tokens.size() == pos && e.scope == scope &&
                     std::memcmp(e.tokens.data(), prompt,
                                 pos * sizeof(std::int32_t)) == 0) {
                     e.lastUsed = ++_tick;               // exact match — safe
@@ -94,8 +99,11 @@ public:
                 std::vector<PayloadId>& evicted) {
         insert(tokens, pos, payload, 0, evicted);
     }
+    /// `scope` = isolation scope of the producing request (5.34.15.1); the same
+    /// tokens under two scopes are two independent entries.
     void insert(const std::int32_t* tokens, std::size_t pos, PayloadId payload,
-                std::size_t bytes, std::vector<PayloadId>& evicted) {
+                std::size_t bytes, std::vector<PayloadId>& evicted,
+                std::string_view scope = {}) {
         if (tokens == nullptr || pos == 0 || (pos % _blockSize) != 0 ||
             payload == kNone || _entries.count(payload) != 0) {
             return;                                     // invalid / id reuse
@@ -104,11 +112,11 @@ public:
             evicted.push_back(payload);                 // can never fit — bounce
             return;
         }
-        const std::uint64_t h = hashTokens(tokens, pos);
+        const std::uint64_t h = hashTokens(tokens, pos, scope);
         auto& bucket = _byHash[h];
         for (const PayloadId pid : bucket) {
             Entry& e = _entries.at(pid);
-            if (e.tokens.size() == pos &&
+            if (e.tokens.size() == pos && e.scope == scope &&
                 std::memcmp(e.tokens.data(), tokens,
                             pos * sizeof(std::int32_t)) == 0) {
                 e.lastUsed = ++_tick;                   // dup prefix — keep old
@@ -118,6 +126,7 @@ public:
         }
         Entry e;
         e.tokens.assign(tokens, tokens + pos);
+        e.scope.assign(scope);
         e.payload  = payload;
         e.refcount = 0;
         e.lastUsed = ++_tick;
@@ -156,14 +165,20 @@ public:
 private:
     struct Entry {
         std::vector<std::int32_t> tokens;   // [0,pos), for the exact-match guard
+        std::string               scope;    // 5.34.15.1 isolation scope (exact match)
         PayloadId                 payload{kNone};
         std::uint64_t             refcount{0};
         std::uint64_t             lastUsed{0};
         std::size_t               bytes{0};   // caller's device image size
     };
 
-    static std::uint64_t hashTokens(const std::int32_t* t, std::size_t n) {
+    static std::uint64_t hashTokens(const std::int32_t* t, std::size_t n,
+                                    std::string_view scope) {
         std::uint64_t h = 1469598103934665603ULL;      // FNV-1a 64 offset basis
+        for (const char c : scope) {                    // scope salts the bucket
+            h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
+            h *= 1099511628211ULL;
+        }
         for (std::size_t i = 0; i < n; ++i) {
             h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(t[i]));
             h *= 1099511628211ULL;                      // FNV prime

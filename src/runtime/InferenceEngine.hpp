@@ -722,9 +722,11 @@ public:
     /// can be restored into another (the ring above is same-slot only). Delegates
     /// to the ServingSession; no-op without one. See ServingSession for semantics.
     std::uint64_t snapshotSlotToPrefixImage(std::size_t slot, std::size_t pos,
-                                            const std::int32_t* tokens);
+                                            const std::int32_t* tokens,
+                                            std::string_view scope = {});
     bool          lookupPrefixImage(std::span<const std::int32_t> prompt,
-                                    std::size_t& outPos, std::uint64_t& outPayload);
+                                    std::size_t& outPos, std::uint64_t& outPayload,
+                                    std::string_view scope = {});
     bool          restorePrefixImageToSlot(std::size_t slot, std::uint64_t payload);
     void          acquirePrefixImage(std::uint64_t payload);
     void          releasePrefixImage(std::uint64_t payload);
