@@ -1222,3 +1222,16 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   (16362 tokens), 3x24k all served; 0 illegal / OOM / NaN.
 - Prod: probe 10/10 identical; conc1 32.4 / conc8 63.9 / conc16 116.1 / conc32 119.8 agg tok/s
   (before: 33.3 / 64.6 / —) → no regression. 1x24k needle correct.
+
+## 2026-12-25 22:35 — 5.34.15 Phase A: Kolibri-1 warm-slot prefix reuse (commit a37ab86) — GB10 prod
+
+- Binary f1eda79c (perf-src), env `MIMIRMIND_ATTN_WARM_SLOT=1` added to the prod env file. Rollback:
+  `build-cudnn/mimirmind.prodbak_53415` (= d448dfd7) + `prod_kolibri_cap16.env.prodbak_53415`.
+  Host: driver 580.196.07, kernel 7.0.0-1028 (GB10 profile re-keyed, a694546).
+- A/B (same host): hole skip alone output-identical (probe 10/10, decode equal). Warm slot on:
+  follow-up TTFT 8k 13.4 s -> 0.21 s, 4k 6.6 s -> 0.17 s, 28k 46.9 s -> 0.25 s; wrong prefix cold.
+- 3h soak (10 multi-turn + 4 cold workers): 0 errors / illegal, warm hit rate 90 %, device memory
+  plateau 102.3 GiB (weights + KV budget), decode conc1 34.2 / conc16 123.9 tok/s (A 34.4 / 124.1).
+- Live verify: probe 10/10 identical vs A, multi-turn texts 8/8, cc2 28k follow-up 0.25 s, 0 illegal.
+- Known: warm resume is not bit-identical to cold prefill (e.g. trailing period), same class as
+  vLLM prefix caching.
