@@ -1402,3 +1402,17 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   `build-cudnn/mimirmind.prodbak_53156` (= af1f5082) + `prod_kolibri_cap16.env.prodbak_53156`
   (warm slot 0), script `backup-53415/restore53156.sh`. Live verify: seq P/P' 9/9 correct, resend
   2/2 incl. LCP 548, 9 warm hits, 0 illegal, hugin running.
+
+## 2026-12-27 — 7.4.4.6 Pegenaut answer language: prompt fix v2 measured (harness only, no engine change)
+
+- The 2026-11-22 language-rule fix is not in Pegenaut (f2594a9) and alone no longer gives English
+  answers. Two more German triggers: the date line suffix "(time zone Europe/Berlin)" and the
+  German RAG block/labels (`rag-context`, Quelle/Seite/<KONTEXT>) for an English UI.
+- Pegenaut probe, kolibri1, greedy: current templates 106/120 and 108/122. fixed3 (no time zone)
+  111/120, fixed3o (offset) 111/118, fixed4 (English RAG block for all UIs) 111/112 but ragDE_power
+  regresses. fixed5 (RAG block + labels follow the UI locale) 113/114, 116/116, 113/114 and
+  116/116 on prod 5.34.15.6: 10 improvements (ragEN_temp, ragEN_price, qaEN_vendor, chatEN_expl);
+  the only flagged item, chatDE_name, is a correct short German answer. The 113/114 misses were
+  the 5.34.15.6 engine bug.
+- Revised handoff v2 written (Synaipse handoffs/pegenaut); sending it is the user's call. Rune
+  7.4.4.5 stays parked.
