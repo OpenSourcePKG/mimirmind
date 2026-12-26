@@ -1621,8 +1621,28 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
         // boundary cost +18% cold TTFT, at the deepest C boundary +12%; the
         // short tail forward is the cheap one. Without a warm-slot consumer it
         // stays one forward per batch.
-        constexpr std::size_t kWarmTail = 64;
-        const bool splitTail = _warmSlot && _prefillChunk > 0;
+        //
+        // 5.34.15.3 — the cross-slot store needs a snapshot at a block-aligned
+        // position (GdnPrefixIndex block, 512 tok). When the store is on, the
+        // split point is rounded down to that block, and the image is taken
+        // there — still the same two forwards, so no extra cold-TTFT cost; the
+        // tail forward just grows by < 512 tokens. Without this the batched
+        // path (the default prefill under MIMIRMIND_MIXED_STEP=1) never fed the
+        // store.
+        constexpr std::size_t kWarmTail   = 64;
+        constexpr std::size_t kXslotBlock = 512;   // == GdnPrefixIndex block size
+        const bool splitTail = (_warmSlot || _xslot) && _prefillChunk > 0;
+        std::vector<std::size_t> split(N, 0);
+        for (std::size_t q = 0; q < N; ++q) {
+            const std::size_t L = chunks[q].size();
+            std::size_t D = (splitTail && L > 2 * kWarmTail) ? L - kWarmTail : 0;
+            if (_xslot && D >= kXslotBlock) {
+                D = (D / kXslotBlock) * kXslotBlock;
+            } else if (!_warmSlot) {
+                D = 0;   // store-only and no aligned block: one forward
+            }
+            split[q] = D;
+        }
         std::vector<std::size_t> done(N, 0);
         std::size_t rounds = 0;
         try {
@@ -1639,8 +1659,7 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
                         std::lock_guard<std::mutex> lk(_mtx);
                         for (; e < N && done[e] < chunks[e].size(); ++e) {
                             const std::size_t L = chunks[e].size();
-                            const std::size_t D =
-                                (splitTail && L > 2 * kWarmTail) ? L - kWarmTail : 0;
+                            const std::size_t D = split[e];
                             const std::size_t t =
                                 (done[e] == 0 && D > 0) ? D : L - done[e];
                             rc.push_back(chunks[e].subspan(done[e], t));
@@ -1668,8 +1687,13 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
                             firstTok[q] = tok[x];
                             lps[q]      = std::move(lp[x]);
                         }
-                        if (splitTail) {
+                        if (_warmSlot && splitTail) {
                             _engine.captureSlotSsmCkpt(run[k + q], done[q]);
+                        }
+                        if (_xslot && split[q] > 0 && done[q] == split[q]) {
+                            _engine.snapshotSlotToPrefixImage(run[k + q], split[q],
+                                                              chunks[q].data(),
+                                                              slotReuseScope(run[k + q]));
                         }
                     }
                     ++rounds;
@@ -1686,6 +1710,9 @@ void ContinuousBatcher::prefillSlotRunBatched(std::span<const std::size_t> run) 
             ok = false;
             const std::string msg = std::string("prefill failed: ") + ex.what();
             for (std::size_t b = 0; b < N; ++b) failSlot(run[k + b], reqs[k + b], msg);
+        }
+        if (ok && _xslot) {
+            _engine.drainPrefixImageFrees();   // 5.34.15.3: forwards above flushed
         }
         if (ok) {
             for (std::size_t b = 0; b < N; ++b) {
@@ -1787,6 +1814,9 @@ bool ContinuousBatcher::runMixedStep() {
     for (std::size_t si : resetMixed) {
         resetSlotSampling(si);
     }
+    if (_xslot) {
+        _engine.drainPrefixImageFrees();   // 5.34.15.3: previous forward flushed
+    }
 
     std::vector<std::int32_t> outTok(nActive, -1);
     std::vector<TokenLogprobs> lps(nActive);   // 8.19.14 (opt-in per slot)
@@ -1835,6 +1865,18 @@ bool ContinuousBatcher::runMixedStep() {
             bool decodeAdvance = false;   // decode slots ++pos after emitting
             if (prefilling[i]) {
                 s.prefillPos = newPrefillPos[i];
+                // 5.34.15.3 — feed the cross-slot store from the true mixed step
+                // too (it never did: 0 store hits with MIMIRMIND_MIXED_STEP=1).
+                // Same rule as the fold / one-shot paths: one snapshot at the
+                // deepest chunk-aligned boundary, while the live state sits there.
+                if (_xslot && _prefillChunk > 0) {
+                    const std::size_t deepest =
+                        (s.promptLen / _prefillChunk) * _prefillChunk;
+                    if (deepest > 0 && s.prefillPos == deepest) {
+                        _engine.snapshotSlotToPrefixImage(i, deepest, s.prompt.data(),
+                                                          slotReuseScope(i));
+                    }
+                }
                 if (!finishesPrefill[i]) {
                     continue;             // still prefilling — no token this step
                 }
@@ -2452,23 +2494,22 @@ void ContinuousBatcher::admitColdSlots(std::size_t& admitted,
                     // wait (FIFO) until a running request ends.
                     const Pending& head = _waiting.front();
                     need = kvNeed(head.prompt.size(), head.maxNew);
-                    // 5.34.15: plan over cold (non-resident) free slots first so
-                    // a warm slot is only given up when nothing else fits.
+                    // 5.34.15 / 5.34.15.2: plan over cold (non-resident) free
+                    // slots first; a warm slot is only given up when nothing
+                    // else fits, and then the least recently used one first.
                     std::vector<std::uint8_t> isFree(_slots.size(), 0);
-                    bool anyResident = false;
+                    std::vector<std::size_t> residents;
                     for (std::size_t k = 0; k < _slots.size(); ++k) {
                         isFree[k] = (_slots[k].occupied || _slots[k].resident) ? 0 : 1;
-                        anyResident = anyResident ||
-                                      (!_slots[k].occupied && _slots[k].resident);
-                    }
-                    auto plan = _kvBudget.plan(need, isFree);
-                    if (anyResident &&
-                        (plan.slot == KvTokenBudget::kNoSlot || !plan.reclaim.empty())) {
-                        for (std::size_t k = 0; k < _slots.size(); ++k) {
-                            isFree[k] = _slots[k].occupied ? 0 : 1;
+                        if (!_slots[k].occupied && _slots[k].resident) {
+                            residents.push_back(k);
                         }
-                        plan = _kvBudget.plan(need, isFree);
                     }
+                    std::sort(residents.begin(), residents.end(),
+                              [this](std::size_t a, std::size_t b) {
+                                  return _slots[a].residentTick < _slots[b].residentTick;
+                              });
+                    const auto plan = _kvBudget.planKeepingWarm(need, isFree, residents);
                     bool reclaimed = plan.slot != KvTokenBudget::kNoSlot;
                     for (const std::size_t r : plan.reclaim) {
                         const std::size_t hw = _kvBudget.highWater(r);

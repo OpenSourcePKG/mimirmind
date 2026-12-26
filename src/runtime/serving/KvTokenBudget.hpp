@@ -120,6 +120,36 @@ public:
         return p;
     }
 
+    /// 5.34.15.2 — plan() that keeps warm conversations. `isColdFree` marks the
+    /// free slots that hold no reusable conversation; `residentsOldestFirst`
+    /// lists the free warm-resident slots, least recently used first. The cold
+    /// slots are tried alone first (reclaiming their idle pages is free); only
+    /// when that cannot fit are warm slots drawn in, one at a time and oldest
+    /// first, so the most recent conversations are the last to lose their KV.
+    [[nodiscard]] Plan planKeepingWarm(std::size_t need,
+                                       std::span<const std::uint8_t> isColdFree,
+                                       std::span<const std::size_t> residentsOldestFirst) const {
+        Plan p = plan(need, isColdFree);
+        if (p.slot != kNoSlot || residentsOldestFirst.empty()) {
+            return p;
+        }
+        std::vector<std::uint8_t> free(_slots.size(), 0);
+        for (std::size_t i = 0; i < free.size() && i < isColdFree.size(); ++i) {
+            free[i] = isColdFree[i];
+        }
+        for (const std::size_t r : residentsOldestFirst) {
+            if (r >= free.size()) {
+                continue;
+            }
+            free[r] = 1;
+            p = plan(need, free);
+            if (p.slot != kNoSlot) {
+                return p;
+            }
+        }
+        return p;
+    }
+
     /// 5.34.15 — would a request that writes up to `need` rows fit on the free
     /// `slot` (a warm-resident slot whose pages are already backed) without
     /// exceeding the budget? Disabled budget: always true.

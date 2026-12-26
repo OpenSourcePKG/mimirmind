@@ -2821,6 +2821,7 @@ std::uint64_t ServingSession::snapshotSlotToPrefixImage(
     if (_state == nullptr || _state->ssm == nullptr || _state->pool == nullptr ||
         !_state->xstore.xslot || _state->xstore.prefixIndex == nullptr || tokens == nullptr ||
         pos == 0) {
+        MM_LOG_DEBUG("serving", "cross-slot store: snapshot skipped slot={} pos={}", slot, pos);
         return GdnPrefixIndex::kNone;
     }
     auto& st = *_state;
@@ -2911,6 +2912,10 @@ std::uint64_t ServingSession::snapshotSlotToPrefixImage(
             st.xstore.pendingFree.push_back(std::move(node.mapped()));
         }
     }
+    MM_LOG_DEBUG("serving", "cross-slot store: snapshot slot={} pos={} scope='{}' {} "
+                 "(entries {}, evicted {})", slot, pos, scope,
+                 ourIdBounced ? "duplicate" : "stored", st.xstore.prefixIndex->size(),
+                 evicted.size() - (ourIdBounced ? 1 : 0));
     if (ourIdBounced) {
         st.xstore.pendingFree.push_back(std::move(img));   // dup: defer our redundant img
         return GdnPrefixIndex::kNone;
@@ -2926,9 +2931,14 @@ bool ServingSession::lookupPrefixImage(const std::int32_t* prompt,
     outPos = 0;
     outPayload = GdnPrefixIndex::kNone;
     if (_state == nullptr || !_state->xstore.xslot || _state->xstore.prefixIndex == nullptr) {
+        MM_LOG_DEBUG("serving", "cross-slot store: lookup skipped (store {})",
+                     _state == nullptr ? "not set up" : "off");
         return false;
     }
     const auto hit = _state->xstore.prefixIndex->lookup(prompt, promptLen, scope);
+    MM_LOG_DEBUG("serving", "cross-slot store: lookup len={} scope='{}' -> {} pos={} "
+                 "(entries {})", promptLen, scope, hit.found ? "hit" : "miss", hit.pos,
+                 _state->xstore.prefixIndex->size());
     if (!hit.found || _state->xstore.prefixImages.count(hit.payload) == 0) {
         return false;
     }

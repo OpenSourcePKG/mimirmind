@@ -117,6 +117,41 @@ TEST(kv_budget_fits_on_warm_slot) {
     EXPECT_TRUE(off.fitsOn(0, 1000));           // disabled budget: always fits
 }
 
+// 5.34.15.2 — a cold admit never takes a warm conversation while cold free
+// slots can hold it (even if their idle pages must be reclaimed first).
+TEST(kv_budget_keep_warm_prefers_cold_slots) {
+    KvTokenBudget b(4, 100);
+    b.onAdmit(0, 30); b.onEnd(0, 30);           // warm, old
+    b.onAdmit(1, 30); b.onEnd(1, 30);           // warm, fresh
+    b.onAdmit(2, 30); b.onEnd(2, 30);           // cold free, idle pages
+    const std::array<std::uint8_t, 4> cold{0, 0, 1, 1};
+    const std::array<std::size_t, 2> warm{0, 1};   // oldest first
+    const auto p = b.planKeepingWarm(40, cold, warm);
+    EXPECT_TRUE(p.slot == 2 || p.slot == 3);
+    for (const std::size_t r : p.reclaim) {
+        EXPECT_TRUE(r != 0 && r != 1);
+    }
+}
+
+// 5.34.15.2 — when only warm slots are left, the least recently used one goes
+// first; the freshest conversation keeps its KV.
+TEST(kv_budget_keep_warm_gives_up_oldest_first) {
+    KvTokenBudget b(3, 100);
+    b.onAdmit(0, 45); b.onEnd(0, 45);           // warm, fresh
+    b.onAdmit(1, 45); b.onEnd(1, 45);           // warm, old
+    b.onAdmit(2, 5);                            // running
+    const std::array<std::uint8_t, 3> cold{0, 0, 0};
+    const std::array<std::size_t, 2> warm{1, 0};   // slot 1 is the oldest
+    const auto p = b.planKeepingWarm(40, cold, warm);
+    EXPECT_EQ(p.slot, std::size_t{1});
+    for (const std::size_t r : p.reclaim) {
+        EXPECT_TRUE(r != 0);
+    }
+    // Nothing fits even with all warm slots: wait.
+    const auto none = b.planKeepingWarm(101, cold, warm);
+    EXPECT_EQ(none.slot, KvTokenBudget::kNoSlot);
+}
+
 } // namespace
 
 int main() {
