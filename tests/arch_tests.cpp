@@ -550,6 +550,53 @@ TEST(responseCleaner_qwen_thinkTagsSplitAcrossTokens) {
     EXPECT_EQ(out, std::string{"Paris"});
 }
 
+TEST(responseCleaner_qwen_lessThanProseIsNotHeld) {
+    // 8.25.10 — a '<' that cannot become "<think>" or "<|WORD..." is prose
+    // ("qty <= threshold", "a < b") and streams at once; it used to be held
+    // until a '>' that never came, so the rest of the answer was lost.
+    using mimirmind::model::ChatTemplate;
+    using mimirmind::model::ResponseCleaner;
+    ResponseCleaner c{ChatTemplate::Style::QwenChatML, -1, -1};
+
+    std::string out;
+    EXPECT_TRUE(feedAndCapture(c, kFakeTextId, "Changed `qty <", out));
+    EXPECT_EQ(out, std::string{"Changed `qty "});   // a bare '<' may still be "<think>"
+    EXPECT_TRUE(feedAndCapture(c, kFakeTextId, "= threshold` to `a < b`", out));
+    EXPECT_TRUE(feedAndCapture(c, kFakeTextId, " and more.", out));
+    EXPECT_EQ(out, std::string{"Changed `qty <= threshold` to `a < b` and more."});
+    std::string r;
+    EXPECT_EQ(c.flush(r), std::string{});
+}
+
+TEST(responseCleaner_qwen_flushReturnsHeldTail) {
+    // 8.25.10 — end of turn (stop or length) with a possible marker prefix
+    // still held: it is ordinary output and must come back from flush().
+    using mimirmind::model::ChatTemplate;
+    using mimirmind::model::ResponseCleaner;
+    ResponseCleaner c{ChatTemplate::Style::QwenChatML, -1, -1};
+
+    std::string out;
+    EXPECT_TRUE(feedAndCapture(c, kFakeTextId, "x <|mask_st", out));
+    EXPECT_EQ(out, std::string{"x "});              // partial pseudo marker held
+    std::string r;
+    EXPECT_EQ(c.flush(r), std::string{"<|mask_st"});
+    EXPECT_TRUE(r.empty());
+    EXPECT_EQ(c.flush(r), std::string{});           // cleaner is empty afterwards
+}
+
+TEST(responseCleaner_qwen_flushInsideThinkIsReasoning) {
+    using mimirmind::model::ChatTemplate;
+    using mimirmind::model::ResponseCleaner;
+    ResponseCleaner c{ChatTemplate::Style::QwenChatML, /*thinkId=*/1, -1};
+
+    std::string text = "still reasoning</thi";
+    std::string reasoning;
+    EXPECT_TRUE(!c.feed(kFakeTextId, text, reasoning));
+    std::string r;
+    EXPECT_EQ(c.flush(r), std::string{});
+    EXPECT_EQ(r, std::string{"ng</thi"});   // closer-length tail held in think
+}
+
 TEST(responseCleaner_qwen_stripsHallucinatedPseudoThinkMarkers) {
     // A non-thinking request nudged into sampling can make the model INVENT a
     // reasoning block wrapped in pseudo special-tokens <|mask_start|>...<|mask_end|>

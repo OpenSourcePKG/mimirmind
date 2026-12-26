@@ -1960,6 +1960,49 @@ bool ChatCompletionHandler::runStreamSession(
                 return false;
             }
 
+            // 8.25.10 — the cleaner may still hold a tail that looked like the
+            // start of a split marker but never completed (e.g. a trailing '<').
+            // It is ordinary output: route it like a last token (tool-call
+            // detector, held-content mode, UTF-8 flush) so it is not dropped.
+            {
+                std::string tailReasoning;
+                std::string tail = state->cleaner.flush(tailReasoning);
+                state->reasoningPending.append(tailReasoning);
+                bool tailCompletedCall = false;
+                if (!tail.empty() && state->toolCallsEnabled) {
+                    tailCompletedCall = state->toolCallDetector.feed(tail);
+                }
+                if (!tail.empty() && state->toolCallsEnabled &&
+                    !state->firstContentSeen) {
+                    const std::size_t nw = tail.find_first_not_of(" \t\n\r");
+                    if (nw != std::string::npos) {
+                        state->firstContentSeen  = true;
+                        state->contentHoldActive = (tail[nw] == '<');
+                    }
+                }
+                if (state->contentHoldActive) {
+                    state->heldContent.append(tail);
+                } else {
+                    state->utf8Pending.append(tail);
+                }
+                if (tailCompletedCall) {
+                    if (!state->heldContent.empty()) {
+                        state->utf8Pending.insert(0, state->heldContent);
+                        state->heldContent.clear();
+                    }
+                    state->contentHoldActive = false;
+                    if (!state->utf8Pending.empty()) {
+                        (void)SseEncoder::writeSseEvent(
+                            sink, SseEncoder::buildContentChunk(
+                                      state->respId, state->created,
+                                      state->echoModel, state->utf8Pending));
+                        state->utf8Pending.clear();
+                    }
+                    (void)emitToolCallBlock(state->toolCallDetector.completedBlock());
+                    state->toolCallDetector.reset();
+                }
+            }
+
             // M-FunctionCalling: a call still open here means generation
             // ended without a closer reaching either the detector (Qwen) or
             // isStop (Gemma 4) — most likely max_tokens hit mid-call. Finalize

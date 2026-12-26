@@ -1301,3 +1301,16 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - 17:32 LIVE on GB10 prod: binary 379aacec (env/config unchanged). Rollback:
   `build-cudnn/mimirmind.prodbak_534155` (= ee54f404), script `backup-53415/restore534155.sh`.
   Live verify: probe 10/10 vs A, hugin running, 0 illegal.
+
+## 2026-12-26 17:55 — 8.25.10 SSE stream no longer drops text after a '<' — GB10 gate (not deployed)
+
+- Binary 5a0d21ff tested in a swap window; prod restored to 379aacec afterwards.
+- Cause: `ResponseCleaner::safeEmitLen` held everything from the last '<' until a '>' arrived
+  (meant for split "<think>"/"<|WORD_start|>" markers), and the held tail was never flushed at
+  end of stream. Any answer with `a < b` / `qty <= x` lost its rest over SSE, for finish=stop and
+  finish=length alike (before: 122/219, 14/250, 203/394 chars streamed vs blocking).
+- Fix: hold only while the tail can still become such a marker; `ResponseCleaner::flush()` at end
+  of stream routes the held tail through the tool-call detector / held-content / UTF-8 flush.
+- Gate: stream == blocking 7/7 (plain and with 14 tools, stop and length, '<'-leading HTML,
+  tool call, 15.9k Claude Code history); probe 10/10, multi-turn texts 8/8, ISO4 PASS,
+  Pegenaut 105/120 pre = post (0 regressions), 0 illegal. Harness `backup-53415/streampar.py`.

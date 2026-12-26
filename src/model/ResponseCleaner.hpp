@@ -98,6 +98,12 @@ public:
         return feed(tokenId, text, discard);
     }
 
+    /// 8.25.10 — end of turn: hand back text still held as a possible split
+    /// marker (it never completed, so it is ordinary output). Answer text is
+    /// returned; held reasoning (inside an open thinking block) goes to
+    /// `reasoning`. Leaves the cleaner empty.
+    [[nodiscard]] std::string flush(std::string& reasoning);
+
 private:
     // Streaming strip of the pre-opened Qwen thinking block. InThink: swallow
     // until the first </think> closer; Done: pass-through (also the initial

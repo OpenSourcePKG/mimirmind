@@ -4,6 +4,7 @@
 #include "model/ResponseCleaner.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <string_view>
 #include <utility>
@@ -63,14 +64,39 @@ ThinkOpen findThinkOpen(const std::string& s) {
     return best;
 }
 
-// Largest emit length that cannot cut a partial opener at the tail: hold back
-// from the last '<' that has no '>' after it (a partial "<think"/"<|WORD_start"
-// still arriving token by token). Legit prose with a stray '<' is held one step.
+// True while `tail` (starting at a '<') can still grow into a marker the answer
+// path acts on: "<think>", or a pseudo special-token "<|WORD_start|>" /
+// "<|im_start|>" whose word is still arriving.
+bool couldBecomeMarker(std::string_view tail) noexcept {
+    constexpr std::string_view kThink{"<think>"};
+    if (tail.size() <= kThink.size() && kThink.substr(0, tail.size()) == tail) {
+        return true;
+    }
+    if (tail.size() < 2 || tail.substr(0, 2) != "<|") {
+        return false;
+    }
+    constexpr std::size_t kMaxWord = 48;   // longer is prose, not a marker
+    std::string_view word = tail.substr(2);
+    if (!word.empty() && word.back() == '|') {
+        word.remove_suffix(1);             // "<|WORD|" waiting for its '>'
+    }
+    if (word.size() > kMaxWord) {
+        return false;
+    }
+    return std::all_of(word.begin(), word.end(), [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    });
+}
+
+// Largest emit length that cannot cut a partial marker at the tail: hold back
+// from the last '<' only while what follows can still become a marker (a
+// partial "<think"/"<|WORD_start" arriving token by token). 8.25.10: prose like
+// "qty <= threshold" or "a < b" is emitted at once; holding from any '<' without
+// a later '>' swallowed the rest of the answer.
 std::size_t safeEmitLen(const std::string& s) {
     const std::size_t lt = s.rfind('<');
     if (lt == std::string::npos) { return s.size(); }
-    if (s.find('>', lt) != std::string::npos) { return s.size(); }
-    return lt;
+    return couldBecomeMarker(std::string_view{s}.substr(lt)) ? lt : s.size();
 }
 
 } // namespace
@@ -88,6 +114,20 @@ ResponseCleaner::ResponseCleaner(ChatTemplate::Style style,
     if (_style == ChatTemplate::Style::QwenChatML && _channelStartId >= 0) {
         _thinkPhase = ThinkPhase::InThink;
     }
+}
+
+std::string ResponseCleaner::flush(std::string& reasoning) {
+    reasoning.clear();
+    std::string held = std::move(_pending);
+    _pending.clear();
+    if (_thinkPhase == ThinkPhase::InThink) {
+        reasoning = std::move(held);   // a closer prefix that never completed
+        return {};
+    }
+    if (_inRoleHeader) {
+        return {};                     // still inside a leaked role-header echo
+    }
+    return held;
 }
 
 bool ResponseCleaner::feed(std::int32_t tokenId, std::string& text,
