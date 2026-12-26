@@ -1344,3 +1344,15 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   output_tokens 21-225 per turn (was 0); 0 "[Tool use interrupted]", 0 mismatch warnings.
   Turn 2+ cached all but the new tail (e.g. 12256 of 12835). Turn 1 26.4 s = cold 12k prefill
   (first request after deploy).
+
+## 2026-12-26 19:10 — Pegenaut check: `ragX_de_on_en.fact` accepts "Kilogramm" (harness only)
+
+- `futhark-test/pgcheck.py` (Spark only, backup `pgcheck.py.bak_kgfix`): fact regex
+  `1[.,]2\s?kg` -> `1[.,]2\s?(kg|Kilogramm)\b`. Kolibri answers "1,2 kg" or "1,2 Kilogramm"
+  depending on server state (fresh server = "Kilogramm", 7 of 40 stored runs), which flipped the
+  baseline between 105 and 106 and showed up as a false regression in gates.
+- Survey of all 40 stored runs: no other fact check fails on wording; the remaining misses are
+  real (German answers to English questions in ragEN_temp / chatEN_expl / chatEN_date, derails,
+  off-topic answers, chatDE_name / chatDE_who identity).
+- Rejudged: g8259 pre/post, g82510 pre/post, flaky1/2 all 106/120, 0 regressions.
+  New Kolibri-1 baseline: 106/120.
