@@ -1282,7 +1282,7 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   ids on 331a55e8). Turn 2 cached 12256 of 12835 (before 1336 -> 19-25 s re-prefill), because the
   Kolibri template's thinking flag no longer flips between turn 1 and the tool loop.
 
-## 2026-12-26 17:25 — 5.34.15.5 identical-prompt resend resumes the warm slot — GB10 gate (not deployed)
+## 2026-12-26 17:25 — 5.34.15.5 identical-prompt resend resumes the warm slot (commit 84991bd) — GB10 prod
 
 - Binary 379aacec tested in a swap window; prod restored to ee54f404 afterwards.
 - Before: a prompt fully contained in a resident slot (LCP == prompt length: client retry,
@@ -1298,3 +1298,6 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - Side finding (pre-existing on ee54f404, not this change): with stream:true the text after a
   `<` is held back and dropped on finish=length (blocking 417 chars, stream 204, cut before
   `qty <= threshold`).
+- 17:32 LIVE on GB10 prod: binary 379aacec (env/config unchanged). Rollback:
+  `build-cudnn/mimirmind.prodbak_534155` (= ee54f404), script `backup-53415/restore534155.sh`.
+  Live verify: probe 10/10 vs A, hugin running, 0 illegal.
