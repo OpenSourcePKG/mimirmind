@@ -1338,3 +1338,9 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - 18:53 LIVE on GB10 prod: binary af1f5082 (env/config unchanged). Rollback:
   `build-cudnn/mimirmind.prodbak_8259` (= 5a0d21ff), script `backup-53415/restore8259.sh`.
   Live verify: probe 10/10 vs A, hugin running, 0 illegal.
+- 18:56 Claude Code via Bifröst on af1f5082 (inventory 4-bug task): solved, tests OK, 18 turns,
+  83.6 s (82 s on ee54f404). Every tool_use block now arrives as progressive input_json_delta
+  (Read 22, Bash 8-16, the two Edits 195 / 213 fragments) instead of one; message_delta
+  output_tokens 21-225 per turn (was 0); 0 "[Tool use interrupted]", 0 mismatch warnings.
+  Turn 2+ cached all but the new tail (e.g. 12256 of 12835). Turn 1 26.4 s = cold 12k prefill
+  (first request after deploy).
