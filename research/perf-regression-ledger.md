@@ -1270,3 +1270,14 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   in sign, all within ±3 % noise -> no cold-TTFT cost from the 512-aligned split. The gate's 2.16 s
   A1 was the first request after boot (no warm-up). Harness `backup-53415/ttftab.{sh,py}`
   (caveat: seeds use Python `hash()`, so prompt lengths differ by ~2 % between runs).
+
+## 2026-12-26 14:28 — 8.25.8 unique tool-call ids + 5.34.15.4 prefix-stable thinking default (commit 284e799) — GB10 prod
+
+- Binary ee54f404 (prod stays Kolibri-1, env/config unchanged). Rollback:
+  `build-cudnn/mimirmind.prodbak_8258` (= 331a55e8), script `backup-53415/restore8258.sh`.
+- Gate (Kolibri-1 prod env): probe 10/10 vs A, multi-turn texts 8/8 (8k 0.18 s, 28k 0.28 s),
+  two-key ISO4 PASS, Pegenaut 105/120 pre = post (0 regressions), 0 illegal.
+- Claude Code via Bifröst (inventory 4-bug task, ~12.3k-token prompt): before = loop on duplicate
+  `call_0` ids ("[Tool use interrupted]"); after = solved, 18 turns, 82 s (188 s with proxy-rewritten
+  ids on 331a55e8). Turn 2 cached 12256 of 12835 (before 1336 -> 19-25 s re-prefill), because the
+  Kolibri template's thinking flag no longer flips between turn 1 and the tool loop.
