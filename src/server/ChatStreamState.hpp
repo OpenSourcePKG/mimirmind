@@ -12,6 +12,7 @@
 #include "model/ToolCallStreamDetector.hpp"
 #include "runtime/InferenceEngine.hpp"        // GenerateParams
 #include "server/ChatRequestParser.hpp"       // ResponseFormat
+#include "server/HermesToolCallStreamer.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -91,6 +92,17 @@ struct ChatStreamState {
     model::ToolCallStreamDetector toolCallDetector;
     int                           nextToolCallIndex{0};
     bool                          anyToolCallEmitted{false};
+    // 8.25.9 — Hermes-JSON calls stream incrementally (header as soon as the
+    // name is known, then argument fragments); other dialects stay buffered.
+    bool                          streamToolArgs{false};
+    HermesToolCallStreamer        argStreamer;
+    std::string                   streamingCallId;
+    // A streamed call hit max_tokens before its arguments closed -> the turn
+    // reports finish_reason "length" (the blocking path returns no call).
+    bool                          streamedCallTruncated{false};
+    // Whitespace-only content after a tool call (e.g. "\n" between two
+    // calls) is held; it is surfaced only when real text follows.
+    std::string                   wsAfterCall;
     // 8.19.10 — held-content mode: when tools are offered and the FIRST
     // visible answer character is '<', content is held server-side until
     // end-of-turn so an unparseable tool-markup response can be salvaged

@@ -65,6 +65,17 @@ struct SseEncoder {
         const std::string& name,
         const std::string& argumentsJson);
 
+    /// 8.25.9 — a follow-up fragment of an announced streamed tool call:
+    /// `delta.tool_calls[{index, function:{arguments: fragment}}]` (no id /
+    /// name, OpenAI incremental shape; the concatenation of all fragments is
+    /// the call's arguments JSON).
+    [[nodiscard]] static nlohmann::json buildToolCallArgsChunk(
+        const std::string& id,
+        std::int64_t       created,
+        const std::string& model,
+        int                toolCallIndex,
+        const std::string& argumentsFragment);
+
     /// 8.19.14 part B — chunk carrying per-token logprobs at
     /// `choices[0].logprobs.content` (delta empty; the text was already streamed
     /// as content chunks). `content` is the OpenAI logprobs content array.

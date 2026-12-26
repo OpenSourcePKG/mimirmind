@@ -1317,3 +1317,21 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - 18:02 LIVE on GB10 prod: binary 5a0d21ff (env/config unchanged). Rollback:
   `build-cudnn/mimirmind.prodbak_82510` (= 379aacec), script `backup-53415/restore82510.sh`.
   Live verify: probe 10/10 vs A, hugin running, 0 illegal.
+
+## 2026-12-26 18:50 — 8.25.9 streamed Hermes tool calls + stream usage — GB10 gate (not deployed)
+
+- Binary af1f5082 tested in a swap window; prod restored to 5a0d21ff afterwards.
+- Before: a streamed tool call arrived as one chunk after the closer (1413-token Write: first
+  byte at 69.8 s = end of decode) and `usage.completion_tokens` was 0 for tool-call streams.
+- After (Kolibri-1, Hermes JSON): the call is announced (id + name) once the name is decoded,
+  then the arguments stream raw. Read call: 13 fragments, first at 0.52 s of 1.00 s; 60-line
+  Write: 787 fragments, first at 0.53 s of 29.96 s. completion_tokens == blocking in 10/10.
+- max_tokens mid-call: the streamed arguments stay unclosed and finish_reason is "length"
+  (blocking returns no call), so a client never executes half a Write.
+- Stream == blocking 10/10 (text exact; tool-call arguments JSON-equal; the stream keeps the
+  model's raw spacing). 0 streamed-vs-parsed mismatch warnings. Probe 10/10, multi-turn texts
+  8/8, ISO4 PASS, 0 illegal. Pegenaut 106 -> 105: `ragX_de_on_en.fact` answers "1,2 Kilogramm"
+  instead of "1,2 kg" (regex wants "kg"); a freshly started server answers "Kilogramm" on the
+  old binary too (8.25.10 gate post on 5a0d21ff), so not a regression of this change.
+- Side finding: the tool-call grammar triggers on `<function=` (Qwen XML), so it never fires for
+  Kolibri's Hermes JSON calls; matches vLLM for tool_choice auto (no constraint there either).

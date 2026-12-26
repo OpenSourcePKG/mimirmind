@@ -22,6 +22,7 @@
 #include "model/ToolCallParser.hpp"
 #include "model/ToolCallStreamDetector.hpp"
 #include "server/GemmaToolParser.hpp"
+#include "server/HermesToolCallStreamer.hpp"
 #include "server/IToolCallParser.hpp"
 #include "server/QwenToolParser.hpp"
 #include "server/ToolCallParserRegistry.hpp"
@@ -548,6 +549,96 @@ TEST(responseCleaner_qwen_thinkTagsSplitAcrossTokens) {
     EXPECT_TRUE(!feedAndCapture(c, kFakeTextId, "thin",        out));
     EXPECT_TRUE(feedAndCapture(c,  kFakeTextId, "k>Paris",     out));
     EXPECT_EQ(out, std::string{"Paris"});
+}
+
+// 8.25.9 — HermesToolCallStreamer: incremental Hermes-JSON tool-call streaming.
+namespace {
+/// Feed `full` to the streamer in `step`-byte growth steps (the detector buffer
+/// only ever grows); returns header count and the concatenated fragments.
+std::string streamInSteps(mimirmind::server::HermesToolCallStreamer& s,
+                          std::string_view full, std::size_t step, int& headers) {
+    std::string out;
+    headers = 0;
+    for (std::size_t n = 1; n <= full.size(); n += step) {
+        const auto st = s.advance(full.substr(0, std::min(n, full.size())));
+        headers += st.header ? 1 : 0;
+        out += st.argsDelta;
+    }
+    const auto st = s.advance(full);
+    headers += st.header ? 1 : 0;
+    out += st.argsDelta;
+    return out;
+}
+} // namespace
+
+TEST(hermesStreamer_streamsArgumentsIncrementally) {
+    using mimirmind::server::HermesToolCallStreamer;
+    const std::string args =
+        R"({"file_path": "/tmp/a.txt", "content": "x < y }\" ä\n{", "n": [1, {"k": 2}]})";
+    const std::string block =
+        "<tool_call>\n{\"name\": \"Write\", \"arguments\": " + args + "}\n</tool_call>";
+    for (std::size_t step : {1u, 3u, 7u, 1000u}) {
+        HermesToolCallStreamer s;
+        int headers = 0;
+        std::string out = streamInSteps(s, block, step, headers);
+        out += s.finish();
+        EXPECT_EQ(headers, 1);
+        EXPECT_EQ(s.name(), std::string{"Write"});
+        EXPECT_TRUE(s.closed());
+        EXPECT_EQ(out, args);   // only the arguments object, never the outer '}'
+    }
+}
+
+TEST(hermesStreamer_headerWaitsForName) {
+    using mimirmind::server::HermesToolCallStreamer;
+    HermesToolCallStreamer s;
+    EXPECT_TRUE(!s.advance("<tool_call>\n{\"name\": \"Wri").header);
+    EXPECT_TRUE(!s.started());
+    const auto st = s.advance("<tool_call>\n{\"name\": \"Write\", \"arguments\": {\"a");
+    EXPECT_TRUE(st.header);
+    EXPECT_EQ(st.argsDelta, std::string{"{\"a"});
+}
+
+TEST(hermesStreamer_neverSplitsUtf8) {
+    using mimirmind::server::HermesToolCallStreamer;
+    HermesToolCallStreamer s;
+    const std::string head = "<tool_call>\n{\"name\": \"W\", \"arguments\": {\"t\": \"";
+    const std::string ae = "\xC3\xA4";   // 'ä'
+    auto st = s.advance(head + ae.substr(0, 1));
+    EXPECT_TRUE(st.header);
+    EXPECT_EQ(st.argsDelta, std::string{"{\"t\": \""});   // lead byte held
+    st = s.advance(head + ae);
+    EXPECT_EQ(st.argsDelta, ae);
+}
+
+TEST(hermesStreamer_truncatedObjectStaysOpen) {
+    // max_tokens mid-call: never close the object (a half Write must not parse
+    // and run); the caller reports finish_reason "length".
+    using mimirmind::server::HermesToolCallStreamer;
+    HermesToolCallStreamer s;
+    std::string out = s.advance("<tool_call>\n{\"name\": \"W\", \"arguments\": "
+                                "{\"a\": [1, {\"b\": \"tex").argsDelta;
+    out += s.finish();
+    EXPECT_EQ(out, std::string{"{\"a\": [1, {\"b\": \"tex"});
+    EXPECT_TRUE(s.truncated());
+    s.reset();
+    EXPECT_TRUE(!s.truncated());
+}
+
+TEST(hermesStreamer_offForOtherShapes) {
+    using mimirmind::server::HermesToolCallStreamer;
+    for (const char* b : {
+             "<tool_call>\n{\"arguments\": {}, \"name\": \"W\"}\n</tool_call>",   // args first
+             "<tool_call>\n{\"name\": \"W\", \"arguments\": \"{}\"}\n</tool_call>", // string args
+             "<tool_call>\n<function=W>\n<parameter=a>\n1\n</parameter>\n</function>",
+             "<function=W>\n</function>"}) {
+        HermesToolCallStreamer s;
+        const auto st = s.advance(b);
+        EXPECT_TRUE(!st.header);
+        EXPECT_TRUE(st.argsDelta.empty());
+        EXPECT_TRUE(!s.started());
+        EXPECT_TRUE(s.finish().empty());
+    }
 }
 
 TEST(responseCleaner_qwen_lessThanProseIsNotHeld) {

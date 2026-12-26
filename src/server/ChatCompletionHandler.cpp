@@ -1458,6 +1458,11 @@ void ChatCompletionHandler::handleStream(const ChatRequest& cr,
     state->logprobsWanted   = cr.logprobs;
     state->toolCallDetector = model::ToolCallStreamDetector(
         style, state->toolCallsEnabled, forcedToolOpener);
+    // 8.25.9 — Hermes JSON (Kolibri-1, Qwen2.5) streams call arguments
+    // incrementally; the XML dialect keeps the whole-block path.
+    state->streamToolArgs =
+        state->toolCallsEnabled && style == model::ChatTemplate::Style::QwenChatML &&
+        state->toolFormat == model::ChatTemplate::ToolFormat::HermesJson;
     // M-Munin.3 (full): move (not copy) the pin into state so it outlives
     // this function — see ChatStreamState::pin.
     state->pin = std::move(target->pin);
@@ -1505,7 +1510,99 @@ bool ChatCompletionHandler::runStreamSession(
             // other Sse write helpers' contract. A block that fails to parse
             // in every dialect is suppressed (with a warning) instead of
             // leaking raw marker text into an agent transcript.
+            // 8.25.9 — write one streamer step: announce the call (content held
+            // before it goes first), then any new arguments fragment.
+            auto writeToolStep = [&](const HermesToolCallStreamer::Step& step) -> bool {
+                const int index = state->nextToolCallIndex;
+                if (step.header) {
+                    std::string before = std::move(state->heldContent);
+                    state->heldContent.clear();
+                    state->contentHoldActive = false;
+                    before += state->utf8Pending;
+                    state->utf8Pending.clear();
+                    if (!before.empty() &&
+                        !SseEncoder::writeSseEvent(
+                            sink, SseEncoder::buildContentChunk(
+                                      state->respId, state->created,
+                                      state->echoModel, before))) {
+                        return false;
+                    }
+                    state->streamingCallId    = makeToolCallId();
+                    state->anyToolCallEmitted = true;
+                    if (!SseEncoder::writeSseEvent(
+                            sink, SseEncoder::buildToolCallChunk(
+                                      state->respId, state->created, state->echoModel,
+                                      index, state->streamingCallId,
+                                      state->argStreamer.name(), ""))) {
+                        return false;
+                    }
+                }
+                if (!step.argsDelta.empty()) {
+                    return SseEncoder::writeSseEvent(
+                        sink, SseEncoder::buildToolCallArgsChunk(
+                                  state->respId, state->created, state->echoModel,
+                                  index, step.argsDelta));
+                }
+                return true;
+            };
+            // Advance the streamer over the detector's growing call buffer.
+            auto advanceToolStream = [&]() -> bool {
+                if (!state->streamToolArgs || !state->toolCallDetector.buffering()) {
+                    return true;
+                }
+                return writeToolStep(
+                    state->argStreamer.advance(state->toolCallDetector.completedBlock()));
+            };
+
             auto emitToolCallBlock = [&](const std::string& block) -> bool {
+                if (state->streamToolArgs) {
+                    if (!writeToolStep(state->argStreamer.advance(block))) {
+                        return false;
+                    }
+                    if (state->argStreamer.started()) {
+                        // The call is already on the wire: close its arguments
+                        // (rest + closers of a truncated object), then check the
+                        // streamed JSON against the parser's result.
+                        const std::string tail = state->argStreamer.finish();
+                        state->streamedCallTruncated =
+                            state->streamedCallTruncated || state->argStreamer.truncated();
+                        if (!tail.empty() &&
+                            !SseEncoder::writeSseEvent(
+                                sink, SseEncoder::buildToolCallArgsChunk(
+                                          state->respId, state->created,
+                                          state->echoModel,
+                                          state->nextToolCallIndex, tail))) {
+                            return false;
+                        }
+                        const std::vector<model::ToolCall> parsed =
+                            state->toolParser
+                                ? state->toolParser->extractBlock(
+                                      block, state->toolSpecs, /*bare=*/false)
+                                : ToolCallExtractor::extractBlock(
+                                      block, state->style, state->toolFormat,
+                                      state->toolSpecs, /*bare=*/false);
+                        const json streamed = json::parse(
+                            state->argStreamer.streamed(), nullptr, false);
+                        const bool same =
+                            parsed.size() == 1 &&
+                            parsed.front().name == state->argStreamer.name() &&
+                            !streamed.is_discarded() &&
+                            streamed == json::parse(parsed.front().argumentsJson,
+                                                    nullptr, false);
+                        if (!same && !state->argStreamer.truncated()) {
+                            MM_LOG_WARN("server",
+                                        "stream {}: streamed tool call '{}' does not "
+                                        "match the parsed block ({} call(s)) — client "
+                                        "sees the streamed arguments",
+                                        state->respId, state->argStreamer.name(),
+                                        parsed.size());
+                        }
+                        ++state->nextToolCallIndex;
+                        state->argStreamer.reset();
+                        return true;
+                    }
+                    state->argStreamer.reset();   // not streamable: whole-block path
+                }
                 // Same native-dialect-first, other-dialect-fallback order as
                 // the blocking path (8.19.6). A block captured via the BARE
                 // `<function=` opener (8.19.9 — envelope dropped) goes
@@ -1576,6 +1673,9 @@ bool ChatCompletionHandler::runStreamSession(
             //    token as a delta-content chunk. The onToken returning
             //    false causes generate() to abort cleanly.
             std::size_t              emittedTokens = 0;
+            // 8.25.9 — every generated (non-stop) token, incl. tool-call and
+            // reasoning tokens; emittedTokens counts content chunks only.
+            std::size_t              generatedTokens = 0;
             runtime::GenerateStats   stats;
             bool                     clientGone    = false;
 
@@ -1612,6 +1712,7 @@ bool ChatCompletionHandler::runStreamSession(
                 // Snapshot the per-token progress even for stripped
                 // tokens so /v1/system/status reflects real decode work.
                 _tracker.incrementDecodeTokens(state->respId);
+                ++generatedTokens;
                 std::string txt = tok.decode(
                     std::span<const std::int32_t>{&id, 1},
                     /*skipSpecial=*/true);
@@ -1675,6 +1776,17 @@ bool ChatCompletionHandler::runStreamSession(
                     txt.clear();
                 }
 
+                // 8.25.9 — hold whitespace-only content after a tool call (the
+                // "\n" between two calls); release it only before real text.
+                if (!txt.empty() && state->anyToolCallEmitted) {
+                    if (txt.find_first_not_of(" \t\n\r") == std::string::npos) {
+                        state->wsAfterCall += txt;
+                        txt.clear();
+                    } else {
+                        txt.insert(0, state->wsAfterCall);
+                        state->wsAfterCall.clear();
+                    }
+                }
                 if (!txt.empty()) {
                     state->utf8Pending.append(txt);
                     const std::size_t cut =
@@ -1692,6 +1804,12 @@ bool ChatCompletionHandler::runStreamSession(
                         }
                         ++emittedTokens;
                     }
+                }
+
+                // 8.25.9 — stream the open call's header / argument fragments.
+                if (!toolCallCompleted && !advanceToolStream()) {
+                    clientGone = true;
+                    return false;
                 }
 
                 if (toolCallCompleted) {
@@ -1897,7 +2015,7 @@ bool ChatCompletionHandler::runStreamSession(
                 // the (potentially long) prefill phase — those are the
                 // highest-value ones to see, they show the user gave up
                 // while waiting for the first token.
-                const bool cancelledInPrefill = (emittedTokens == 0);
+                const bool cancelledInPrefill = (generatedTokens == 0);
                 MM_LOG_INFO("server",
                             "stream {}: aborted mid-{} "
                             "(emitted={}, prefill={:.0f}ms)",
@@ -2179,6 +2297,11 @@ bool ChatCompletionHandler::runStreamSession(
                 state->reasoningPending.clear();
             }
 
+            // 8.25.9 — trailing whitespace after a tool call is not an answer.
+            if (state->anyToolCallEmitted &&
+                state->utf8Pending.find_first_not_of(" \t\n\r") == std::string::npos) {
+                state->utf8Pending.clear();
+            }
             // Flush any UTF-8 buffer leftover (partial codepoint at the
             // end — rare but possible when the model stops mid-grapheme
             // on length cutoff). Receivers may show U+FFFD.
@@ -2199,8 +2322,12 @@ bool ChatCompletionHandler::runStreamSession(
             // M-FunctionCalling: matches the blocking path — a turn that
             // emitted a tool call reports "tool_calls" regardless of which
             // stop condition ended decoding.
-            const std::string finish = state->anyToolCallEmitted ? "tool_calls"
-                                      : (hitStop ? "stop" : "length");
+            // 8.25.9 — a streamed call cut by max_tokens is not a finished
+            // call: report "length" like the blocking path (which drops it).
+            const std::string finish =
+                state->anyToolCallEmitted && !state->streamedCallTruncated
+                    ? "tool_calls"
+                    : (hitStop && !state->streamedCallTruncated ? "stop" : "length");
 
             (void)SseEncoder::writeSseEvent(
                 sink,
@@ -2214,7 +2341,7 @@ bool ChatCompletionHandler::runStreamSession(
                     sink,
                     SseEncoder::buildUsageChunk(state->respId, state->created,
                                      state->echoModel, state->promptIds.size(),
-                                     emittedTokens, stats.cachedTokens));
+                                     generatedTokens, stats.cachedTokens));
             }
             (void)SseEncoder::writeSseDone(sink);
 
@@ -2231,20 +2358,20 @@ bool ChatCompletionHandler::runStreamSession(
             }
             MM_LOG_INFO("server",
                         "stream {} model={} prompt={} cached={} emitted={} "
-                        "prefill={:.0f}ms decode={:.0f}ms energy={:.1f}J "
-                        "finish={}{}",
+                        "generated={} prefill={:.0f}ms decode={:.0f}ms "
+                        "energy={:.1f}J finish={}{}",
                         state->respId, state->echoModel,
                         state->promptIds.size(), stats.cachedTokens,
-                        emittedTokens,
+                        emittedTokens, generatedTokens,
                         stats.prefillMs, stats.decodeMs,
                         stats.packageJoules, finish, streamSpecSuffix);
 
             this->_metrics.recordSuccess(
-                state->tenantId, state->promptIds.size(), emittedTokens,
+                state->tenantId, state->promptIds.size(), generatedTokens,
                 stats.packageJoules, stats.prefillMs, stats.decodeMs,
                 state->echoModel, state->keyId);
             if (state->session) {
-                state->session->succeeded(state->promptIds.size(), emittedTokens,
+                state->session->succeeded(state->promptIds.size(), generatedTokens,
                                           stats.prefillMs, finish);
             }
 

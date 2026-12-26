@@ -1581,6 +1581,7 @@ add_library(mimirmind_engine OBJECT
     src/server/ApiServer.cpp
     src/server/ChatCompletionHandler.cpp
     src/server/ThinkingPolicy.cpp
+    src/server/HermesToolCallStreamer.cpp
     src/server/AdminAuditLog.cpp
     src/server/AdminKeyHandler.cpp
     src/server/InflightKeyRegistry.cpp
@@ -2028,6 +2029,7 @@ add_executable(arch_tests
     src/server/GemmaToolParser.cpp
     src/server/ToolCallParserRegistry.cpp
     src/server/ThinkingPolicy.cpp
+    src/server/HermesToolCallStreamer.cpp
     src/runtime/thermal/GpuClockGovernor.cpp
     src/runtime/thermal/PowerMonitor.cpp
     src/runtime/thermal/SystemMonitor.cpp
