@@ -110,6 +110,14 @@ std::int32_t SlabDecodeStepper::prefillSlot(
             "SlabDecodeStepper::prefillSlot: chunk overflows slab context cap");
     }
 
+    // 5.34.15.6: the lookup is a HOST write into xBufP (unified memory). A
+    // non-final chunk returns without a sync (no token readback), and a chunk
+    // of T <= kPrefillDrainThreshold is not drained per block, so its forward
+    // can still be running on xBufP here: the in-flight blocks would overwrite
+    // this chunk's embeddings with the previous chunk's hidden states. That is
+    // what a warm resume split at a chunk boundary (e.g. [460,512) + [512,521))
+    // hit. Wait for the stream first; after a readback this returns at once.
+    _ops.flush();
     float* const xBufP = _xBufP.as<float>();
     compute::embeddingLookup(_w.tokEmb->type, _w.tokEmb->usmPtr,
                              _dims.dModel, _dims.vocabEmb, tokens, xBufP);
@@ -346,6 +354,9 @@ void SlabDecodeStepper::prefillRagged(
 
     float* const xBufP = _xBufP.as<float>();
     const std::span<const std::int32_t> tok{_raggedTok.data(), R};
+    // The lookup is a host write into xBufP; a preceding non-final prefill
+    // chunk may still be running on it (see prefillSlot).
+    _ops.flush();
     compute::embeddingLookup(_w.tokEmb->type, _w.tokEmb->usmPtr,
                              _dims.dModel, _dims.vocabEmb, tok, xBufP);
     if (_dims.scaleEmbedding) {

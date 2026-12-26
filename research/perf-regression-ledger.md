@@ -1379,3 +1379,22 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   Cost: follow-up turns on kolibri1 prefill the whole prompt again (TTFT of 5.34.15 lost).
 - The ragDE_rate misses in the 7.4.4.6 prompt runs (f5a/f5c, "Hallo Stefan, ich bin Pegenaut,
   dein") were this bug, not the prompt.
+
+## 2026-12-26 21:08 — 5.34.15.6 root cause + fix: host embedding write races the previous prefill chunk (slab)
+
+- Stage dumps (debug-only binary, rows 440-530, cold P vs warm P on identical tokens): the warm
+  resume runs as two forwards, [460,512) T=52 and [512,521) T=9. Layer-0 input of the second one
+  has row norms ~500 (embeddings 15-58); rows 460-511 match cold exactly. Not KV, not attention.
+- Cause: `SlabDecodeStepper::prefillSlot` embeds on the HOST straight into xBufP (unified
+  memory). A non-final chunk returns without a sync, and T <= 256 is not drained per block, so
+  the previous chunk's 50 blocks were still running on xBufP and overwrote the new embeddings.
+  Cold prefill starts with a full 512 chunk (drained per block), so it never hit; the 513 SWA
+  window was a coincidence, the real edge is the chunk boundary 512. Same host write in
+  `prefillRagged`.
+- Fix: `_ops.flush()` before the host embedding in prefillSlot and prefillRagged (returns at
+  once after a readback). Gate on GB10 (binary 1f84b0b8, warm slot ON): seq P/P' 9/9 correct
+  (was 8/8 garbage), threshold sweep 7/7 + repeat 8/8 SAME, resend 2/2 incl. LCP 548, parallel
+  x2: no garbage (6/6 + 2/6 SAME; the 4 DIFFs are "Das Funkmodul RX-47" vs "Das RX-47", both
+  correct, cold flips the same way with batch composition). Pegenaut old 106/120 and 108/122,
+  0 regressions vs g8259_post; fixed5 116/116, 0 regressions vs p74446c_f5b. 88 warm hits,
+  0 illegal. Not deployed (prod still af1f5082, warm slot off).
