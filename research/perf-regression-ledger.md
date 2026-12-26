@@ -1356,3 +1356,26 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   off-topic answers, chatDE_name / chatDE_who identity).
 - Rejudged: g8259 pre/post, g82510 pre/post, flaky1/2 all 106/120, 0 regressions.
   New Kolibri-1 baseline: 106/120.
+
+## 2026-12-26 20:40 — kolibri1 warm-slot resume across the SWA window gives garbage; warm slot OFF on prod
+
+- Found while measuring 7.4.4.6: an identical resend of a Pegenaut RAG prompt (LCP == prompt,
+  5.34.15.5 path) answered a different question; a resume at 301 answered with the system text.
+- Deterministic shape (same binary af1f5082, single stream, `threshold.py`): resume a warm slot
+  at 460 and prefill to end 503 -> identical to cold; to end 520+ -> wrong, non-deterministic
+  ("1111...", "eineinein...", answer to another question). Kolibri-1 SWA window = 513, so the bad
+  case is a resumed prefill chunk (offset > 0) whose queries straddle position 513. Cold prefill
+  (chunk at 0, then at 512) is always correct. The identical-resend failure is a follow-on: it
+  reads KV that an earlier bad resume wrote.
+- Ruled out: slot compaction (slab path has no shared pool), SWA ring (slab is linear), prefill
+  kernel window mask (base per-query kernel, nQPerKv=12 so no GQA/TC variant), cuDNN buckets,
+  scalar staging ring. Env bisect (one knob per restart, 8 probes each): `MIMIRMIND_ATTN_CUDNN=0`
+  6/8 bad, `MIMIRMIND_KOLIBRI_MOE_GROUPED_MIN_T=0` 5/8, `MIMIRMIND_DEVICE_ALLOC=0` 3/8 -> none of
+  them is the cause. Remaining suspects: SWA-layer prefill at offset > 0 (K/V write + RoPE or the
+  base prefill kernel). Root cause open.
+- 20:38 prod mitigation (user go): `prod_kolibri_cap16.env` MIMIRMIND_ATTN_WARM_SLOT=1 -> 0
+  (backup `prod_kolibri_cap16.env.prodbak_warmslot`), same binary af1f5082. Verify: threshold
+  probe 6/6 and ragDE_rate resend 2/2 identical to cold, 0 warm hits, 0 illegal, hugin running.
+  Cost: follow-up turns on kolibri1 prefill the whole prompt again (TTFT of 5.34.15 lost).
+- The ragDE_rate misses in the 7.4.4.6 prompt runs (f5a/f5c, "Hallo Stefan, ich bin Pegenaut,
+  dein") were this bug, not the prompt.
