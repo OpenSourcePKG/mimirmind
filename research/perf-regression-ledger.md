@@ -1264,3 +1264,9 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - Gate Kolibri-1 (prod env): probe 10/10, multi-turn texts 8/8 (8k 13.4 -> 0.18 s, 28k 46.9 ->
   0.28 s), two-key test: the last follow-up now keeps its warm slot (cached 4996, before: miss).
 - Live verify: probe 10/10 vs A, 0 illegal, hugin running.
+- 13:03 cold-TTFT A/B/A2/B2 (qwen3.6, MIXED_STEP=1, maxBatch 2, xslot on; A = 361825e1, B = 331a55e8;
+  unique prompts, warm-up first, median of 3): 1k 0.48/0.48/0.46/0.49 s, 5k 1.71/1.68/1.67/1.64,
+  8k 2.72/2.75/2.72/2.61, 16k 5.73/5.91/5.73/5.46, 2x8k burst 5.46/5.65/5.44/5.41. B and B2 disagree
+  in sign, all within ±3 % noise -> no cold-TTFT cost from the 512-aligned split. The gate's 2.16 s
+  A1 was the first request after boot (no warm-up). Harness `backup-53415/ttftab.{sh,py}`
+  (caveat: seeds use Python `hash()`, so prompt lengths differ by ~2 % between runs).
