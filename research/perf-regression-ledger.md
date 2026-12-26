@@ -1302,7 +1302,7 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   `build-cudnn/mimirmind.prodbak_534155` (= ee54f404), script `backup-53415/restore534155.sh`.
   Live verify: probe 10/10 vs A, hugin running, 0 illegal.
 
-## 2026-12-26 17:55 — 8.25.10 SSE stream no longer drops text after a '<' — GB10 gate (not deployed)
+## 2026-12-26 17:55 — 8.25.10 SSE stream no longer drops text after a '<' (commit abca0a4) — GB10 prod
 
 - Binary 5a0d21ff tested in a swap window; prod restored to 379aacec afterwards.
 - Cause: `ResponseCleaner::safeEmitLen` held everything from the last '<' until a '>' arrived
@@ -1314,3 +1314,6 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - Gate: stream == blocking 7/7 (plain and with 14 tools, stop and length, '<'-leading HTML,
   tool call, 15.9k Claude Code history); probe 10/10, multi-turn texts 8/8, ISO4 PASS,
   Pegenaut 105/120 pre = post (0 regressions), 0 illegal. Harness `backup-53415/streampar.py`.
+- 18:02 LIVE on GB10 prod: binary 5a0d21ff (env/config unchanged). Rollback:
+  `build-cudnn/mimirmind.prodbak_82510` (= 379aacec), script `backup-53415/restore82510.sh`.
+  Live verify: probe 10/10 vs A, hugin running, 0 illegal.
