@@ -1318,7 +1318,7 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   `build-cudnn/mimirmind.prodbak_82510` (= 379aacec), script `backup-53415/restore82510.sh`.
   Live verify: probe 10/10 vs A, hugin running, 0 illegal.
 
-## 2026-12-26 18:50 — 8.25.9 streamed Hermes tool calls + stream usage — GB10 gate (not deployed)
+## 2026-12-26 18:50 — 8.25.9 streamed Hermes tool calls + stream usage (commit 824102b) — GB10 prod
 
 - Binary af1f5082 tested in a swap window; prod restored to 5a0d21ff afterwards.
 - Before: a streamed tool call arrived as one chunk after the closer (1413-token Write: first
@@ -1335,3 +1335,6 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   old binary too (8.25.10 gate post on 5a0d21ff), so not a regression of this change.
 - Side finding: the tool-call grammar triggers on `<function=` (Qwen XML), so it never fires for
   Kolibri's Hermes JSON calls; matches vLLM for tool_choice auto (no constraint there either).
+- 18:53 LIVE on GB10 prod: binary af1f5082 (env/config unchanged). Rollback:
+  `build-cudnn/mimirmind.prodbak_8259` (= 5a0d21ff), script `backup-53415/restore8259.sh`.
+  Live verify: probe 10/10 vs A, hugin running, 0 illegal.
