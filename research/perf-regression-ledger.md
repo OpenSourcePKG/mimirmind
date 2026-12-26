@@ -1253,3 +1253,14 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - GPU gate (qwen3.6, maxBatch 2, MIXED_STEP=0): old bin leaked (other key cached 4096), new bin
   cached 0 across keys, own follow-ups cached 4096 (TTFT 1.6 -> 0.4 s).
 - Live verify: probe 10/10 vs A, multi-turn texts 8/8, 28k follow-up 0.28 s, 0 illegal.
+
+## 2026-12-26 12:25 — 5.34.15.2 LRU warm-slot eviction + 5.34.15.3 cross-slot store under mixed step (commit 9d56d8b) — GB10 prod
+
+- Binary 331a55e8 (prod stays Kolibri-1, env unchanged incl. MIMIRMIND_ATTN_WARM_SLOT=1).
+  Rollback: `build-cudnn/mimirmind.prodbak_53415_23x` (= 361825e1).
+- Gate qwen3.6 (maxBatch 2, MIXED_STEP=1): other key cached 0, own follow-ups cached 5120
+  (TTFT 0.16 s), 2 cross-slot hits (before: 0 store snapshots under mixed step). Cold A1 2.16 s
+  vs 1.85 s before (single sample, not yet A/B-confirmed).
+- Gate Kolibri-1 (prod env): probe 10/10, multi-turn texts 8/8 (8k 13.4 -> 0.18 s, 28k 46.9 ->
+  0.28 s), two-key test: the last follow-up now keeps its warm slot (cached 4996, before: miss).
+- Live verify: probe 10/10 vs A, 0 illegal, hugin running.
