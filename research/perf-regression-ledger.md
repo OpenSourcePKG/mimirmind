@@ -1281,3 +1281,20 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   `call_0` ids ("[Tool use interrupted]"); after = solved, 18 turns, 82 s (188 s with proxy-rewritten
   ids on 331a55e8). Turn 2 cached 12256 of 12835 (before 1336 -> 19-25 s re-prefill), because the
   Kolibri template's thinking flag no longer flips between turn 1 and the tool loop.
+
+## 2026-12-26 17:25 — 5.34.15.5 identical-prompt resend resumes the warm slot — GB10 gate (not deployed)
+
+- Binary 379aacec tested in a swap window; prod restored to ee54f404 afterwards.
+- Before: a prompt fully contained in a resident slot (LCP == prompt length: client retry,
+  regenerate, stream-then-blocking resend) was skipped by `findWarmSlot` -> full cold prefill.
+  After: back off to LCP-1 and recompute the last prompt token (vLLM behaviour).
+- Kolibri-1 resend: 8.6k-token prompt (14 Claude Code tools) 17.5-18.1 s -> 1.0 s (cached 8589);
+  15.9k Claude Code history 35.3-35.8 s -> 4.65 s (cached 15933).
+- Gate: probe 10/10 vs A, multi-turn texts 8/8, ISO4 PASS, Pegenaut 105/120 pre = post
+  (0 regressions), 0 illegal.
+- Text: 8.6k case identical cold vs warm; 15.9k case identical for ~60 tokens, then a greedy
+  near-tie flips (single-token T=1 recompute of the last prompt token vs inside a prefill chunk;
+  KV rows [0, L-1) are the same). Same non-batch-invariance class as vLLM prefix caching.
+- Side finding (pre-existing on ee54f404, not this change): with stream:true the text after a
+  `<` is held back and dropped on finish=length (blocking 417 chars, stream 204, cut before
+  `qty <= threshold`).

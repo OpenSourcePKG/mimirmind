@@ -625,9 +625,18 @@ std::size_t ContinuousBatcher::findWarmSlot(
             ++lcp;
         }
         if (lcp > diagBestLcp) { diagBestLcp = lcp; }
+        // 5.34.15.5 — the whole new prompt is resident (identical resend, client
+        // retry, regenerate): back off one token so the last prompt token is
+        // recomputed for its logits, as vLLM prefix caching does. The slot's old
+        // answer beyond the prompt is the same conversation being redone, so it
+        // counts as a continuation.
+        const bool fullyResident = lcp == prompt.size();
+        if (fullyResident) {
+            --lcp;
+        }
         // Need >=1 new token to prefill, and the checkpoint must be strictly
         // inside the new prompt.
-        if (lcp == 0 || lcp >= prompt.size()) {
+        if (lcp == 0) {
             continue;
         }
         const std::size_t pos = _engine.slotCkptBestPos(i, lcp);
@@ -639,7 +648,7 @@ std::size_t ContinuousBatcher::findWarmSlot(
             if (pos < _attnWarmMinTokens) {
                 continue;   // only a shared template head: not worth a reuse
             }
-            cont = lcp + kContSlack >= rl;
+            cont = fullyResident || lcp + kContSlack >= rl;
             if (!cont && coldFree) {
                 continue;   // keep the other conversation; a cold slot is free
             }
