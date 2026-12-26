@@ -16,6 +16,7 @@
 #include "server/IToolCallParser.hpp"
 #include "server/ToolCallExtractor.hpp"
 #include "server/ToolCallParserRegistry.hpp"
+#include "server/ThinkingPolicy.hpp"
 
 #include "model/ResponseCleaner.hpp"
 #include "model/ToolCallConstraint.hpp"
@@ -53,36 +54,6 @@ namespace mimirmind::server {
 using nlohmann::json;
 
 namespace {
-
-/// Resolve the effective enable_thinking for a request. An explicit request
-/// value always wins. When UNSET, the default is thinking-ON for the FIRST-TURN
-/// tool decision (tools offered, tool_choice != "none", and no tool result yet
-/// in the transcript), OFF otherwise.
-///
-/// Why (2026-10-01, measured vs vLLM@nvfp4, same quant + same jinja template):
-/// with thinking forced OFF (the old default) qwen3.6 under-fires tools and
-/// hallucinates — 3/8 on clear weather questions vs vLLM's 7/8. vLLM leaves
-/// thinking ON (its template default) so the model reasons "identify intent ->
-/// call the tool" before deciding. Our engine with enable_thinking=true scores
-/// 8/8. So the regression was NEVER the quant or the prompt (both identical to
-/// vLLM) — it was our thinking-OFF policy suppressing the tool-decision reasoning.
-/// Scope is deliberately the first-turn decision only: tool-LOOP continuations
-/// (a tool result already present) keep the greedy clamp + stay fast, and plain
-/// chat stays thinking-off, so grounded-RAG latency is unaffected (it also sets
-/// enable_thinking:false explicitly, which still wins). Server decides.
-inline bool resolveThinking(const ChatRequest& cr) {
-    if (cr.enableThinking.has_value()) {
-        return *cr.enableThinking;
-    }
-    const bool toolsOffered = !cr.tools.empty() && cr.toolChoice != "none";
-    if (!toolsOffered) {
-        return false;
-    }
-    const bool inToolLoop = std::any_of(
-        cr.messages.begin(), cr.messages.end(),
-        [](const model::ChatMessage& m) { return m.role == model::ChatRole::Tool; });
-    return !inToolLoop;   // reason on the first tool decision, not mid-loop
-}
 
 /// Resolve a model-emitted tool name to an OFFERED tool (8.19.13.1): exact
 /// match first, then case-insensitive (kills `read` vs `Read`, `write` vs
@@ -327,12 +298,7 @@ bool ChatCompletionHandler::prepareChatRequest(
     // otherwise (default) — and on any render/parse error — fall back to the
     // hardcoded per-family encoder, so default behaviour is byte-identical.
     const model::LlmConfig& cfg = targetEngine.config();
-    const bool useJinja = [&]() {
-        if (const char* e = std::getenv("MIMIRMIND_ENABLE_JINJA")) {
-            return e[0] != '0';           // ops override wins
-        }
-        return cfg.enableJinja;           // per-model default (off)
-    }() && !cfg.chatTemplate.empty();
+    const bool useJinja = ThinkingPolicy::jinjaActive(cfg);
 
     bool jinjaOk = false;
     if (useJinja) {
@@ -342,12 +308,12 @@ bool ChatCompletionHandler::prepareChatRequest(
             const std::string eosText = tok.eosId() >= 0
                 ? std::string{tok.tokenText(tok.eosId())} : std::string{};
             model::chat::JinjaChatTemplate jt(cfg.chatTemplate, bosText, eosText);
-            // Resolve enable_thinking (resolveThinking: first-turn tool decisions
+            // Resolve enable_thinking (ThinkingPolicy: first-turn tool decisions
             // default thinking-ON for vLLM-parity tool-firing; explicit wins) and
             // pass a CONCRETE value so the template renders a matching
             // generation-prompt shape (pre-opened <think> when reasoning, else the
             // pre-closed <think>\n\n</think>\n\n). 8.24.5 / 2026-10-01 tool-fix.
-            const std::optional<bool> effThinking{resolveThinking(cr)};
+            const std::optional<bool> effThinking{ThinkingPolicy::resolve(cr, cfg)};
             promptIds = jt.encode(tok, msgs, cr.tools,
                                   /*addGenerationPrompt=*/true, effThinking);
             jinjaOk = true;
@@ -362,7 +328,7 @@ bool ChatCompletionHandler::prepareChatRequest(
     if (!jinjaOk) {
         promptIds = model::ChatTemplate::encode(
             style, tok, msgs, /*addGenerationPrompt=*/true, cr.tools,
-            std::optional<bool>{resolveThinking(cr)}, toolFormat,
+            std::optional<bool>{ThinkingPolicy::resolve(cr, cfg)}, toolFormat,
             cfg.templateUsesThink, cfg.toolDefsStructuredXml);
     }
 
@@ -431,7 +397,8 @@ bool ChatCompletionHandler::prepareChatRequest(
         if (!PromptTrimmer::applyPromptTrim(msgs, promptIds, params.maxNewTokens,
                              targetEngine.maxContextTokens(),
                              targetEngine.config().contextLength,
-                             tok, style, cr.tools, std::optional<bool>{resolveThinking(cr)},
+                             tok, style, cr.tools,
+                             std::optional<bool>{ThinkingPolicy::resolve(cr, targetEngine.config())},
                              toolFormat, targetEngine.config().templateUsesThink,
                              targetEngine.config().toolDefsStructuredXml,
                              report, trimErr)) {
@@ -544,7 +511,7 @@ void ChatCompletionHandler::applySamplingPolicy(
     // anti-loop floor stays active under greedy (8.19.5). Rollback:
     // MIMIRMIND_TOOLLOOP_SAMPLED=1 restores client sampling in tool loops.
     if (!cr.tools.empty() && params.sampling.temperature > 0.0F &&
-        !resolveThinking(cr)) {
+        !ThinkingPolicy::resolve(cr, targetEngine.config())) {
         const bool inToolLoop = std::any_of(
             cr.messages.begin(), cr.messages.end(),
             [](const model::ChatMessage& m) {
@@ -571,7 +538,7 @@ void ChatCompletionHandler::applySamplingPolicy(
     // fall back to a GENERIC anti-degeneration sampling (same for every model —
     // any temp>0 escapes the argmax loop; thinking must never be pure argmax).
     // Fills only values the client left open; never lowers a hotter explicit temp.
-    if (resolveThinking(cr)) {
+    if (ThinkingPolicy::resolve(cr, targetEngine.config())) {
         const auto& mc = targetEngine.config();
         constexpr float        kGenericEscapeTemp = 0.6F;   // model-agnostic floor
         constexpr float        kGenericEscapeTopP = 0.95F;
@@ -635,7 +602,7 @@ void ChatCompletionHandler::applySamplingPolicy(
         // (the loop-prone regime); any client that already samples is untouched.
         // Skipped for parity teacher-forcing; ops rollback via the env.
         if (floorOn && !teacherForcing && greedy &&
-            !resolveThinking(cr) &&
+            !ThinkingPolicy::resolve(cr, targetEngine.config()) &&
             mc.samplingTempDefault > 0.0F) {
             // Cap the escape temperature: a checkpoint may declare temp=1.0
             // (qwen3.6), which escapes the loop but adds hedging/noise on factual
@@ -1084,7 +1051,7 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
               // enable_thinking:true pre-opens <think>; an unclosed block then
               // means the whole span is reasoning (mirror the streaming cleaner
               // + vLLM), not a content answer.
-              /*thinkPreOpened=*/resolveThinking(cr));
+              /*thinkPreOpened=*/ThinkingPolicy::resolve(cr, engine.config()));
 
     // M-FunctionCalling: when tools were offered and the model emitted a tool
     // call, surface it as structured tool_calls instead of content. Decode
@@ -1302,6 +1269,11 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
     if (!toolCalls.empty()) {
         normalizeToolCallNames(toolCalls, cr.tools);
     }
+    // 8.25.8 — the parsers number calls per response ("call_0", ...); give each
+    // a response-unique id before it goes on the wire.
+    for (auto& call : toolCalls) {
+        call.id = makeToolCallId();
+    }
 
     const std::int64_t now   = unixNow();
     const std::string finish = !toolCalls.empty() ? "tool_calls"
@@ -1454,7 +1426,7 @@ void ChatCompletionHandler::handleStream(const ChatRequest& cr,
         // Mirror ChatTemplate's thinkOn = enableThinking.value_or(false): the
         // prompt pre-closes the think block whenever thinking is off (default,
         // or explicit false), so the cleaner must start in content mode.
-        /*thinkPreClosed=*/!resolveThinking(cr));
+        /*thinkPreClosed=*/!ThinkingPolicy::resolve(cr, engine.config()));
     state->promptIds = std::move(promptIds);
     state->stopIds   = std::move(stopIds);
     state->params    = std::move(params);
@@ -1574,8 +1546,7 @@ bool ChatCompletionHandler::runStreamSession(
                     return true;
                 }
                 for (const auto& call : calls) {
-                    const std::string callId =
-                        "call_" + std::to_string(state->nextToolCallIndex);
+                    const std::string callId = makeToolCallId();   // 8.25.8
                     if (!SseEncoder::writeSseEvent(
                             sink,
                             SseEncoder::buildToolCallChunk(
@@ -2134,8 +2105,7 @@ bool ChatCompletionHandler::runStreamSession(
                 }
                 if (!calls.empty()) {
                     for (const auto& call : calls) {
-                        const std::string callId =
-                            "call_" + std::to_string(state->nextToolCallIndex);
+                        const std::string callId = makeToolCallId();   // 8.25.8
                         (void)SseEncoder::writeSseEvent(
                             sink,
                             SseEncoder::buildToolCallChunk(

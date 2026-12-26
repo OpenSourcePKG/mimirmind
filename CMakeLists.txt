@@ -1580,6 +1580,7 @@ add_library(mimirmind_engine OBJECT
     src/server/ApiHelpers.cpp
     src/server/ApiServer.cpp
     src/server/ChatCompletionHandler.cpp
+    src/server/ThinkingPolicy.cpp
     src/server/AdminAuditLog.cpp
     src/server/AdminKeyHandler.cpp
     src/server/InflightKeyRegistry.cpp
@@ -2026,6 +2027,7 @@ add_executable(arch_tests
     src/server/QwenToolParser.cpp
     src/server/GemmaToolParser.cpp
     src/server/ToolCallParserRegistry.cpp
+    src/server/ThinkingPolicy.cpp
     src/runtime/thermal/GpuClockGovernor.cpp
     src/runtime/thermal/PowerMonitor.cpp
     src/runtime/thermal/SystemMonitor.cpp
@@ -2103,6 +2105,7 @@ target_link_libraries(security_tests PRIVATE mimirmind_core_common)
 
 add_executable(admin_api_tests
     tests/admin_api_tests.cpp
+    src/server/ApiHelpers.cpp
     src/server/AdminAuditLog.cpp
     src/server/AdminKeyHandler.cpp
     src/server/InflightKeyRegistry.cpp
@@ -2122,6 +2125,9 @@ add_executable(admin_api_tests
 )
 
 target_include_directories(admin_api_tests PRIVATE tests)
+# 8.25.8: ApiHelpers (tool-call / request ids) includes the header-only httplib.
+target_include_directories(admin_api_tests SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/httplib)
 
 target_link_libraries(admin_api_tests PRIVATE mimirmind_core_common)
 

@@ -10,20 +10,33 @@ namespace mimirmind::server {
 
 using nlohmann::json;
 
-std::string makeRequestId() {
+namespace {
+
+/// `prefix` + 24 random alphanumerics.
+std::string randomId(std::string_view prefix) {
     // thread_local: chat requests to different models run on parallel
     // dispatcher threads (per-target mutex), so a shared PRNG would be a
     // data race on its internal state and could hand out duplicate ids.
     thread_local std::mt19937_64 rng{std::random_device{}()};
     static constexpr char kAlpha[] =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    std::string out = "chatcmpl-";
+    std::string out{prefix};
     out.reserve(out.size() + 24);
     std::uniform_int_distribution<std::size_t> d{0, sizeof(kAlpha) - 2};
     for (int i = 0; i < 24; ++i) {
         out.push_back(kAlpha[d(rng)]);
     }
     return out;
+}
+
+} // namespace
+
+std::string makeRequestId() {
+    return randomId("chatcmpl-");
+}
+
+std::string makeToolCallId() {
+    return randomId("call_");
 }
 
 std::int64_t unixNow() {

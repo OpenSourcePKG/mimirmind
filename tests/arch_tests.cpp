@@ -17,6 +17,7 @@
 #include "compute/Softmax.hpp"
 #include "model/ResponseCleaner.hpp"
 #include "model/chat/JinjaChatTemplate.hpp"
+#include "server/ThinkingPolicy.hpp"
 #include "model/Tokenizer.hpp"
 #include "model/ToolCallParser.hpp"
 #include "model/ToolCallStreamDetector.hpp"
@@ -1621,6 +1622,50 @@ TEST(toolParser_qwenHermes_intactJsonStillParses) {
         "{\"city\": \"Kiel\"}}\n</tool_call>");
     EXPECT_EQ(calls.size(), std::size_t{1});
     EXPECT_TRUE(calls[0].argumentsJson == R"({"city":"Kiel"})");
+}
+
+// ---- 5.34.15.4 ThinkingPolicy: no per-turn thinking flip when it changes the prefix ----
+
+TEST(thinking_policy_flip_only_when_prefix_stable) {
+    using mimirmind::model::ChatMessage;
+    using mimirmind::model::ChatRole;
+    using mimirmind::model::ToolSpec;
+    using mimirmind::server::ChatRequest;
+    using mimirmind::server::ThinkingPolicy;
+    ::unsetenv("MIMIRMIND_ENABLE_JINJA");
+
+    // qwen3.6-like: the flag only shapes the generation prompt.
+    mimirmind::model::LlmConfig suffix;
+    suffix.enableJinja  = true;
+    suffix.chatTemplate =
+        "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}"
+        "{% if add_generation_prompt %}<assistant>{% if enable_thinking is defined and "
+        "enable_thinking is false %}<think></think>{% endif %}{% endif %}";
+    // Kolibri-1-like: the flag is rendered into the system block.
+    mimirmind::model::LlmConfig prefix = suffix;
+    prefix.chatTemplate =
+        "<system>{{ messages[0].content }}{% if enable_thinking is defined and "
+        "enable_thinking is false %} Reasoning is disabled.{% else %} Reasoning high."
+        "{% endif %}</system>{% for m in messages[1:] %}<{{ m.role }}>{{ m.content }}"
+        "{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}";
+
+    EXPECT_TRUE(ThinkingPolicy::flipKeepsPrefix(suffix));
+    EXPECT_TRUE(!ThinkingPolicy::flipKeepsPrefix(prefix));
+
+    ChatRequest first;   // first tool decision: tools offered, no tool result yet
+    first.tools    = {ToolSpec{"probe", "{}"}};
+    first.messages = {ChatMessage{ChatRole::System, "s", {}, {}},
+                      ChatMessage{ChatRole::User, "u", {}, {}}};
+    ChatRequest loop = first;   // tool loop: a tool result is present
+    loop.messages.push_back(ChatMessage{ChatRole::Tool, "r", {}, "call_x"});
+
+    EXPECT_TRUE(ThinkingPolicy::resolve(first, suffix));    // reason on turn 1
+    EXPECT_TRUE(!ThinkingPolicy::resolve(loop, suffix));
+    EXPECT_TRUE(!ThinkingPolicy::resolve(first, prefix));   // constant off
+    EXPECT_TRUE(!ThinkingPolicy::resolve(loop, prefix));
+    ChatRequest explicitOn = loop;
+    explicitOn.enableThinking = true;                       // explicit always wins
+    EXPECT_TRUE(ThinkingPolicy::resolve(explicitOn, prefix));
 }
 
 // ---- 8.24.3 JinjaChatTemplate render core ----------------------------------

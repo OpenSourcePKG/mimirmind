@@ -9,6 +9,7 @@
 
 #include "core/security/ApiKeyStore.hpp"
 #include "server/AdminAuditLog.hpp"
+#include "server/ApiHelpers.hpp"
 #include "server/AdminKeyHandler.hpp"
 #include "server/InflightKeyRegistry.hpp"
 #include "server/IsoTime.hpp"
@@ -36,6 +37,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <chrono>
 #include <cstring>
 #include <expected>
@@ -928,6 +930,19 @@ TEST(log_ring_records_only_while_watched) {
     p = ring.since(p.next, 10);
     EXPECT_EQ(p.lines.size(), 1u);
     EXPECT_EQ(p.lines[0].text, std::string{"live 3"});
+}
+
+// 8.25.8 — tool-call ids are unique across calls (agent clients key tool_use
+// blocks by id; a per-response "call_0" made Claude Code drop later turns).
+TEST(tool_call_ids_are_unique_and_openai_shaped) {
+    std::unordered_set<std::string> seen;
+    for (int i = 0; i < 10000; ++i) {
+        const std::string id = mimirmind::server::makeToolCallId();
+        EXPECT_EQ(id.size(), std::size_t{5 + 24});
+        EXPECT_TRUE(id.rfind("call_", 0) == 0);
+        EXPECT_TRUE(seen.insert(id).second);
+    }
+    EXPECT_TRUE(mimirmind::server::makeRequestId().rfind("chatcmpl-", 0) == 0);
 }
 
 int main() { return mm::test::run(); }

@@ -22,9 +22,10 @@ struct ToolSpec {
 /// A tool call the model emitted, normalised to the OpenAI shape so the
 /// server can return it under `choices[].message.tool_calls[]`.
 ///
-///   `id`            — server-synthesised correlation id (e.g. "call_0");
-///                     most local models don't emit one, but OpenAI clients
-///                     need it to match a later role:"tool" result.
+///   `id`            — correlation id. The parsers fill a per-response
+///                     placeholder ("call_0", ...); the server replaces it with
+///                     a unique `call_<random>` before emitting (8.25.8) —
+///                     clients match a later role:"tool" result by it.
 ///   `name`          — the function name.
 ///   `argumentsJson` — the arguments as a JSON *string* (OpenAI stringifies
 ///                     them), e.g. `{"query":"Rechnung"}`.
