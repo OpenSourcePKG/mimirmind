@@ -1398,3 +1398,7 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   correct, cold flips the same way with batch composition). Pegenaut old 106/120 and 108/122,
   0 regressions vs g8259_post; fixed5 116/116, 0 regressions vs p74446c_f5b. 88 warm hits,
   0 illegal. Not deployed (prod still af1f5082, warm slot off).
+- 21:21 LIVE on GB10 prod: binary 1f84b0b8 + `MIMIRMIND_ATTN_WARM_SLOT=1` again. Rollback:
+  `build-cudnn/mimirmind.prodbak_53156` (= af1f5082) + `prod_kolibri_cap16.env.prodbak_53156`
+  (warm slot 0), script `backup-53415/restore53156.sh`. Live verify: seq P/P' 9/9 correct, resend
+  2/2 incl. LCP 548, 9 warm hits, 0 illegal, hugin running.
