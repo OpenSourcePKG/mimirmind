@@ -18,6 +18,7 @@
 #
 # Usage:
 #   anchor_stream_harness.py --key sk-... --out baseline.json      # capture
+#   anchor_stream_harness.py --key sk-... --model kolibri1 --out b.json
 #   anchor_stream_harness.py --diff baseline.json candidate.json   # compare
 
 import argparse
@@ -83,12 +84,12 @@ TESTS = {
 }
 
 
-def run_one(key, body):
+def run_one(key, body, url=BASE_URL):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     req = urllib.request.Request(
-        BASE_URL, data=json.dumps(body).encode(),
+        url, data=json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {key}",
                  "Content-Type": "application/json"})
     rec = {
@@ -148,8 +149,9 @@ def run_one(key, body):
     return rec
 
 
-def capture(key, out):
-    result = {name: run_one(key, body) for name, body in TESTS.items()}
+def capture(key, out, model=MODEL, url=BASE_URL):
+    result = {name: run_one(key, dict(body, model=model), url)
+              for name, body in TESTS.items()}
     with open(out, "w") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
     n_err = sum(1 for r in result.values() if r["error"])
@@ -220,13 +222,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--key")
     ap.add_argument("--out")
+    ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--url", default=BASE_URL)
     ap.add_argument("--diff", nargs=2, metavar=("BASE", "CAND"))
     args = ap.parse_args()
     if args.diff:
         return diff(*args.diff)
     if not args.key or not args.out:
         ap.error("capture needs --key and --out")
-    return capture(args.key, args.out)
+    return capture(args.key, args.out, args.model, args.url)
 
 
 if __name__ == "__main__":
