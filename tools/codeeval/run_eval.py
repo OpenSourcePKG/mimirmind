@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +68,23 @@ def start_bifrost(args, log_path):
         p.terminate()
         raise RuntimeError("bifrost did not come up, see " + log_path)
     return p
+
+
+def wait_upstream(args, timeout=600):
+    """The upstream must answer (any HTTP status) before a task starts."""
+    import ssl
+    ctx = ssl._create_unverified_context() if args.insecure else None
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            urllib.request.urlopen(args.upstream.rstrip("/").rsplit("/v1", 1)[0] + "/health",
+                                   timeout=10, context=ctx)
+            return True
+        except urllib.error.HTTPError:
+            return True
+        except OSError:
+            time.sleep(15)
+    return False
 
 
 def prompt_for(task):
@@ -210,9 +228,15 @@ def run_task(task, args, root, out_dir):
         touched_tests = [c[3:] for c in changed if c[3:] in task["test_files"]]
         overlay(repo, task["commit"], task["test_files"], work)   # graded against the real tests
         solved, tail = sandbox_tests(task, work, args)
+        metrics = analyse(events)
+        if metrics["ttft_cold"] is None:          # not one model token: a broken link, not a result
+            for suffix in (".json", ".events.jsonl"):
+                if os.path.exists(os.path.join(out_dir, task["id"] + suffix)):
+                    os.remove(os.path.join(out_dir, task["id"] + suffix))
+            return {"infra_error": True}
         rec = {"task": task["id"], "model": args.model, "solved": solved, "wall_s": round(wall, 1),
                "timed_out": timed_out, "changed_files": len(changed), "touched_tests": touched_tests,
-               **analyse(events), "test_tail": tail[-600:]}
+               **metrics, "test_tail": tail[-600:]}
         with open(os.path.join(out_dir, f"{task['id']}.json"), "w") as fh:
             json.dump(rec, fh, indent=1, ensure_ascii=False)
         with open(os.path.join(out_dir, f"{task['id']}.events.jsonl"), "w") as fh:
@@ -243,6 +267,7 @@ def main():
     ap.add_argument("--limit", type=int)
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--task-timeout", type=int, default=900, help="seconds per task")
+    ap.add_argument("--resume", action="store_true", help="skip tasks that already have a result")
     ap.add_argument("--oracle", action="store_true",
                     help="only check the grading: each task must fail without and pass with its fix")
     args = ap.parse_args()
@@ -262,7 +287,16 @@ def main():
     bif = start_bifrost(args, os.path.join(out_dir, "bifrost.log"))
     try:
         for i, task in enumerate(tasks, 1):
+            if args.resume and os.path.exists(os.path.join(out_dir, f"{task['id']}.json")):
+                continue
+            if not wait_upstream(args):
+                print(f"[{i}/{len(tasks)}] upstream unreachable for 10 min, stopping", flush=True)
+                break
             rec = run_task(task, args, os.path.expanduser(args.root), out_dir)
+            if rec.get("infra_error"):
+                print(f"[{i}/{len(tasks)}] {task['id']:28s} INFRA ERROR (no model reply), result dropped",
+                      flush=True)
+                continue
             print(f"[{i}/{len(tasks)}] {task['id']:28s} solved={rec['solved']!s:5s} turns={rec['turns']:2d} "
                   f"tools={rec['tool_calls']:2d} invalid={rec['invalid_tool_calls']} loops={rec['loops']} "
                   f"ttft={rec['ttft_cold']}/{rec['ttft_warm_median']} wall={rec['wall_s']}s", flush=True)
