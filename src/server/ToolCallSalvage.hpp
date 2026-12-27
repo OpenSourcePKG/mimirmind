@@ -5,7 +5,7 @@
 
 #include "model/ChatTemplate.hpp"          // ChatTemplate::Style
 #include "model/ToolCall.hpp"              // ToolSpec
-#include "runtime/InferenceEngine.hpp"     // GenerateParams
+#include "runtime/GenerateParams.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -55,16 +55,32 @@ public:
     /// a masked re-decode keeps the request's own (anti-loop-lifted) sampling
     /// (the blocking path — see 8.19.13.5).
     /// `logCtx`: prefix for the "re-decode failed" warning (e.g. "stream 42: ").
+    ///
+    /// `toolFormat` picks the dialect (8.25.14): Hermes JSON (Kolibri-1,
+    /// Qwen2.5) prefills `<tool_call>\n` and masks with the Hermes JSON call
+    /// grammar; Qwen3-Coder XML keeps `<tool_call>\n<function=` + the XML body.
     [[nodiscard]] static std::vector<std::int32_t> redecode(
         const std::vector<std::int32_t>&  promptIds,
         const runtime::GenerateParams&    params,
         std::span<const model::ToolSpec>  tools,
         const model::Tokenizer&           tok,
         model::ChatTemplate::Style        style,
+        model::ChatTemplate::ToolFormat   toolFormat,
         bool                              grammarOn,
         bool                              alwaysGreedy,
         const Redecoder&                  redecoder,
         std::string_view                  logCtx);
+
+    /// The opener `redecode` prefills for this style + dialect (empty = no
+    /// salvage). Callers prepend it to the re-decoded text before `parse`.
+    [[nodiscard]] static std::string_view
+    openerText(model::ChatTemplate::Style      style,
+               model::ChatTemplate::ToolFormat toolFormat) noexcept;
+
+    /// Parse opener + re-decoded text in the dialect `redecode` forced.
+    [[nodiscard]] static std::vector<model::ToolCall>
+    parse(std::string_view salvText, std::span<const model::ToolSpec> tools,
+          model::ChatTemplate::Style style, model::ChatTemplate::ToolFormat toolFormat);
 };
 
 } // namespace mimirmind::server

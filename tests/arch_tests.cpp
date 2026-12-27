@@ -27,6 +27,7 @@
 #include "server/IToolCallParser.hpp"
 #include "server/QwenToolParser.hpp"
 #include "server/ToolCallParserRegistry.hpp"
+#include "server/ToolCallSalvage.hpp"
 #include "runtime/thermal/GpuClockGovernor.hpp"
 #include "runtime/Lcp.hpp"
 #include "runtime/thermal/PowerMonitor.hpp"
@@ -981,6 +982,58 @@ TEST(hermesCallGrammar_forcesNameAndSchema) {
     c = ToolCallConstraint::forHermesJsonCall(tools, tok);
     const std::string badType = R"({"name": "Read", "arguments": {"file_path": "a", "limit": ")";
     EXPECT_TRUE(feedChars(*c, badType, v) < badType.size());
+}
+
+TEST(toolSalvage_hermesPrefillsJsonOpenerAndGrammar) {
+    // 8.25.14 — salvage on a Hermes JSON model (Kolibri-1) must prefill the
+    // JSON opener and mask with the Hermes call grammar, not the XML dialect.
+    using mimirmind::model::ChatTemplate;
+    using mimirmind::server::ToolCallSalvage;
+    const auto tok = makeCharTokenizer();
+    const std::vector<std::int32_t> prompt{5, 6, 7};
+    mimirmind::runtime::GenerateParams params;
+    params.maxNewTokens = 4096;
+
+    std::vector<std::int32_t> seenPrompt;
+    std::size_t seenMax = 0;
+    bool grammarOk = false;
+    const std::string body = R"({"name": "Grep", "arguments": {"pattern": "x"}})" "\n\x01";
+    auto redecoder = [&](const std::vector<std::int32_t>& sp,
+                         const mimirmind::runtime::GenerateParams& gp,
+                         std::shared_ptr<mimirmind::model::ToolCallConstraint> fc) {
+        seenPrompt = sp;
+        seenMax    = gp.maxNewTokens;
+        grammarOk  = fc != nullptr && feedChars(*fc, body, tok.vocabSize()) == body.size();
+        return tok.encode(R"({"name": "Grep", "arguments": {"pattern": "x"}})" "\n</tool_call>",
+                          /*addBos=*/false);
+    };
+    const auto out = ToolCallSalvage::redecode(
+        prompt, params, hermesTestTools(), tok, ChatTemplate::Style::QwenChatML,
+        ChatTemplate::ToolFormat::HermesJson, /*grammarOn=*/true,
+        /*alwaysGreedy=*/true, redecoder, "");
+    const std::string_view opener = ToolCallSalvage::openerText(
+        ChatTemplate::Style::QwenChatML, ChatTemplate::ToolFormat::HermesJson);
+    EXPECT_EQ(std::string{opener}, std::string{"<tool_call>\n"});
+    EXPECT_EQ(tok.decode(std::span<const std::int32_t>(seenPrompt).subspan(prompt.size()),
+                         /*skipSpecial=*/false),
+              std::string{opener});
+    EXPECT_EQ(seenMax, std::size_t{1024});
+    EXPECT_TRUE(grammarOk);
+
+    const auto calls = ToolCallSalvage::parse(
+        std::string{opener} + tok.decode(out, /*skipSpecial=*/false), hermesTestTools(),
+        ChatTemplate::Style::QwenChatML, ChatTemplate::ToolFormat::HermesJson);
+    EXPECT_EQ(calls.size(), std::size_t{1});
+    if (!calls.empty()) {
+        EXPECT_EQ(calls[0].name, std::string{"Grep"});
+        EXPECT_EQ(nlohmann::json::parse(calls[0].argumentsJson),
+                  nlohmann::json::parse(R"({"pattern":"x"})"));
+    }
+
+    // The XML dialect keeps its fuller opener.
+    EXPECT_EQ(std::string{ToolCallSalvage::openerText(ChatTemplate::Style::QwenChatML,
+                                                      ChatTemplate::ToolFormat::QwenXml)},
+              std::string{"<tool_call>\n<function="});
 }
 
 TEST(cleanResponse_qwen_unclosedPreOpenedIsAllReasoning) {

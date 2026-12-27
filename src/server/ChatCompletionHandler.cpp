@@ -1216,8 +1216,10 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
         }
         if ((missingReq || saladLike || fenceOrCall)
             && (off == nullptr || off[0] != '0')) {
+            const model::ChatTemplate::ToolFormat salvageFormat =
+                model::ChatTemplate::toolFormatFromArch(engine.config().architecture);
             const std::string_view kSalvageOpener =
-                model::ChatTemplate::toolCallSalvageOpenerText(salvageStyle);
+                ToolCallSalvage::openerText(salvageStyle, salvageFormat);
             // 8.30.11.2 — shared salvage re-decode core (ToolCallSalvage);
             // blocking keeps the request's own sampling under a grammar mask,
             // greedy otherwise (alwaysGreedy=false). Executor: batcher-or-engine.
@@ -1236,15 +1238,15 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
             };
             const std::vector<std::int32_t> redecoded =
                 ToolCallSalvage::redecode(promptIds, params, cr.tools, tok,
-                                          salvageStyle, grammarOn,
+                                          salvageStyle, salvageFormat, grammarOn,
                                           /*alwaysGreedy=*/false, redecoder,
                                           /*logCtx=*/"");
             if (!redecoded.empty()) {
                 const std::string salvText =
                     std::string{kSalvageOpener} +
                     tok.decode(redecoded, /*skipSpecial=*/false);
-                toolCalls =
-                    ToolCallExtractor::parseCanonicalXml(salvText, cr.tools);
+                toolCalls = ToolCallSalvage::parse(salvText, cr.tools,
+                                                   salvageStyle, salvageFormat);
             }
             if (!toolCalls.empty()) {
                 MM_LOG_WARN("server",
@@ -2217,8 +2219,8 @@ bool ChatCompletionHandler::runStreamSession(
                      || model::ToolCallParser::looksLikeToolMarkupSalad(full)
                      || streamFenceOrCall)) {
                     // One-shot forced re-decode — the blocking path's twin.
-                    constexpr std::string_view kSalvageOpener =
-                        "<tool_call>\n<function=";
+                    const std::string_view kSalvageOpener =
+                        ToolCallSalvage::openerText(state->style, state->toolFormat);
                     // 8.30.11.2 — shared salvage re-decode core (ToolCallSalvage);
                     // streaming always forces greedy (alwaysGreedy=true).
                     auto redecoder =
@@ -2247,15 +2249,15 @@ bool ChatCompletionHandler::runStreamSession(
                     const std::vector<std::int32_t> redecoded =
                         ToolCallSalvage::redecode(
                             state->promptIds, state->params, state->toolSpecs,
-                            tok, state->style, streamGrammarOn,
+                            tok, state->style, state->toolFormat, streamGrammarOn,
                             /*alwaysGreedy=*/true, redecoder,
                             "stream " + state->respId + ": ");
                     if (!redecoded.empty()) {
                         const std::string salvText =
                             std::string{kSalvageOpener} +
                             tok.decode(redecoded, /*skipSpecial=*/false);
-                        calls = ToolCallExtractor::parseCanonicalXml(
-                            salvText, state->toolSpecs);
+                        calls = ToolCallSalvage::parse(salvText, state->toolSpecs,
+                                                       state->style, state->toolFormat);
                     }
                     if (calls.empty() && streamMissingReq) {
                         // Do not drop below the original incomplete call.

@@ -6,6 +6,7 @@
 #include "compute/ComputeMatmul.hpp"
 #include "compute/ComputeOps.hpp"
 #include "compute/Sampling.hpp"
+#include "runtime/GenerateParams.hpp"
 #include "core/backend/ComputeContext.hpp"
 #include "core/gguf/GgufReader.hpp"
 #include "core/gguf/WeightsMap.hpp"
@@ -92,25 +93,6 @@ class DFlashDecoder;  // friend collaborator — DFlash block-diffusion draft
 class ServingSession; // collaborator — batched / continuous-batch decode
                       // (reaches the engine via public accessors, not friend)
 } // namespace engine
-
-/**
- * Sampling + generation knobs. Default is greedy/argmax — sampling.temperature
- * <= 0 keeps the decode loop bit-identical to plain argmax.
- *
- * `stopIds` is an additional list of token ids that terminate the loop
- * (besides the tokenizer's EOS). M7c populates it with chat-template
- * markers like Qwen's `<|im_end|>`.
- */
-struct GenerateParams {
-    std::size_t                  maxNewTokens{256};
-    compute::SamplingParams      sampling{};
-    std::vector<std::int32_t>    stopIds{};
-    // 5.34.15 — prefix-reuse isolation scope (like vLLM's `cache_salt`): KV
-    // computed for one scope is never reused for a request of another scope.
-    // Set by the HTTP layer to the owning customer (tenant, else API key);
-    // empty only when auth is off.
-    std::string                  cacheScope{};
-};
 
 /**
  * Timings + counters from one generate() call. Optional output param.

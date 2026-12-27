@@ -2028,6 +2028,7 @@ add_executable(arch_tests
     src/server/QwenToolParser.cpp
     src/server/GemmaToolParser.cpp
     src/server/ToolCallParserRegistry.cpp
+    src/server/ToolCallSalvage.cpp
     src/server/ThinkingPolicy.cpp
     src/server/HermesToolCallStreamer.cpp
     src/runtime/thermal/GpuClockGovernor.cpp
