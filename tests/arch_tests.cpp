@@ -19,6 +19,7 @@
 #include "model/chat/JinjaChatTemplate.hpp"
 #include "server/ThinkingPolicy.hpp"
 #include "model/Tokenizer.hpp"
+#include "model/ToolCallConstraint.hpp"
 #include "model/ToolCallParser.hpp"
 #include "model/ToolCallStreamDetector.hpp"
 #include "server/GemmaToolParser.hpp"
@@ -39,6 +40,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#include <nlohmann/json.hpp>
 #include <thread>
 
 #include <algorithm>
@@ -864,6 +868,119 @@ TEST(cleanResponse_qwen_dropsRepeatedThinkOpener) {
         /*thinkPreOpened=*/true);
     EXPECT_TRUE(none.empty());
     EXPECT_EQ(unclosed, std::string{"\nstill reasoning"});
+}
+
+// 8.25.12 — Hermes JSON call grammar for tool_choice "required" (Kolibri-1).
+namespace {
+/// Byte-level BPE tokenizer with one token per printable ASCII char plus the
+/// specials "</tool_call>" and "<|im_end|>" (eos), so a test can drive the
+/// grammar matcher character by character.
+mimirmind::model::Tokenizer makeCharTokenizer() {
+    const std::string dir = "/tmp/mm_char_tok_" + std::to_string(::getpid());
+    ::mkdir(dir.c_str(), 0755);
+    nlohmann::json vocab = nlohmann::json::object();
+    int id = 0;
+    vocab["\xC4\xA0"] = id++;   // 'Ġ' = space
+    vocab["\xC4\x8A"] = id++;   // 'Ċ' = newline
+    for (char c = 33; c < 127; ++c) {
+        vocab[std::string(1, c)] = id++;
+    }
+    nlohmann::json tj;
+    tj["model"] = {{"type", "BPE"}, {"vocab", vocab}, {"merges", nlohmann::json::array()}};
+    tj["added_tokens"] = nlohmann::json::array(
+        {{{"id", id}, {"content", "</tool_call>"}}, {{"id", id + 1}, {"content", "<|im_end|>"}}});
+    std::ofstream(dir + "/tokenizer.json") << tj.dump();
+    std::ofstream(dir + "/tokenizer_config.json") << R"({"eos_token":"<|im_end|>"})";
+    mimirmind::model::Tokenizer tok;
+    tok.loadFromHfJson(dir);
+    return tok;
+}
+
+/// Feed `text` (one char per token; "\x01" = the </tool_call> special) through
+/// the constraint. Returns the number of chars accepted before the first one
+/// the mask forbids (== text.size() when the whole text is allowed).
+std::size_t feedChars(mimirmind::model::ToolCallConstraint& c, std::string_view text,
+                      std::size_t vocab) {
+    auto idOf = [](char ch) -> std::int32_t {
+        if (ch == ' ') return 0;
+        if (ch == '\n') return 1;
+        if (ch == '\x01') return 96;   // </tool_call>
+        return 2 + (ch - 33);
+    };
+    std::vector<float> logits(vocab);
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        std::fill(logits.begin(), logits.end(), 0.0F);
+        c.maskLogits(logits.data(), logits.size());
+        const std::int32_t t = idOf(text[i]);
+        if (!std::isfinite(logits[static_cast<std::size_t>(t)])) {
+            return i;
+        }
+        c.advance(t);
+    }
+    return text.size();
+}
+
+const std::vector<mimirmind::model::ToolSpec>& hermesTestTools() {
+    static const std::vector<mimirmind::model::ToolSpec> tools{
+        {"Read", R"({"type":"function","function":{"name":"Read","parameters":{"type":"object",)"
+                 R"("properties":{"file_path":{"type":"string"},"limit":{"type":"integer"}},)"
+                 R"("required":["file_path"]}}})"},
+        {"Grep", R"({"type":"function","function":{"name":"Grep","parameters":{"type":"object",)"
+                 R"("properties":{"pattern":{"type":"string"}},"required":["pattern"]}}})"},
+    };
+    return tools;
+}
+} // namespace
+
+TEST(hermesCallGrammar_acceptsValidCallAndCloser) {
+    using mimirmind::model::ToolCallConstraint;
+    const auto tok = makeCharTokenizer();
+    const auto c = ToolCallConstraint::forHermesJsonCall(hermesTestTools(), tok);
+    EXPECT_TRUE(c != nullptr && c->active());
+    const std::string call =
+        R"({"name": "Read", "arguments": {"file_path": "/tmp/a.txt", "limit": 5}})"
+        "\n\x01";
+    EXPECT_EQ(feedChars(*c, call, tok.vocabSize()), call.size());
+
+    const auto g = ToolCallConstraint::forHermesJsonCall(hermesTestTools(), tok);
+    const std::string grep = R"({"name":"Grep","arguments":{"pattern":"x"}})" "\n\x01";
+    EXPECT_EQ(feedChars(*g, grep, tok.vocabSize()), grep.size());
+}
+
+TEST(hermesCallGrammar_forcesNameAndSchema) {
+    using mimirmind::model::ToolCallConstraint;
+    const auto tok = makeCharTokenizer();
+    const auto& tools = hermesTestTools();
+    const std::size_t v = tok.vocabSize();
+
+    // Prose instead of a call: the first char is already forbidden.
+    auto c = ToolCallConstraint::forHermesJsonCall(tools, tok);
+    EXPECT_EQ(feedChars(*c, "I will read", v), std::size_t{0});
+
+    // A name that was not offered stops at the diverging char.
+    c = ToolCallConstraint::forHermesJsonCall(tools, tok);
+    const std::string badName = R"({"name": "Write")";
+    EXPECT_EQ(feedChars(*c, badName, v), std::string{R"({"name": ")"}.size());
+
+    // A key outside Read's schema is forbidden (strict).
+    c = ToolCallConstraint::forHermesJsonCall(tools, tok);
+    const std::string badKey = R"({"name": "Read", "arguments": {"filename")";
+    EXPECT_TRUE(feedChars(*c, badKey, v) < badKey.size());
+
+    // Grep's key after name Read is forbidden (name and schema are bound).
+    c = ToolCallConstraint::forHermesJsonCall(tools, tok);
+    const std::string crossed = R"({"name": "Read", "arguments": {"pattern")";
+    EXPECT_TRUE(feedChars(*c, crossed, v) < crossed.size());
+
+    // The object cannot close before the required file_path.
+    c = ToolCallConstraint::forHermesJsonCall(tools, tok);
+    const std::string missing = R"({"name": "Read", "arguments": {}})";
+    EXPECT_TRUE(feedChars(*c, missing, v) < missing.size());
+
+    // A wrong type (string for the integer limit) is forbidden.
+    c = ToolCallConstraint::forHermesJsonCall(tools, tok);
+    const std::string badType = R"({"name": "Read", "arguments": {"file_path": "a", "limit": ")";
+    EXPECT_TRUE(feedChars(*c, badType, v) < badType.size());
 }
 
 TEST(cleanResponse_qwen_unclosedPreOpenedIsAllReasoning) {

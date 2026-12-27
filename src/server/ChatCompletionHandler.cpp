@@ -111,9 +111,20 @@ inline bool toolGrammarEnabled() {
 /// returns nullptr otherwise so the sampler is untouched.
 inline std::shared_ptr<model::ToolCallConstraint> makeToolConstraint(
         std::span<const model::ToolSpec> tools, const model::Tokenizer& tok,
-        const std::string& toolChoice) {
+        const std::string& toolChoice, model::ChatTemplate::ToolFormat toolFormat,
+        std::string_view forcedToolOpener) {
     if (!toolGrammarEnabled() || tools.empty() || toolChoice == "none") {
         return nullptr;
+    }
+    // 8.25.12 — Hermes JSON (Kolibri-1, Qwen2.5). With the "<tool_call>\n"
+    // opener prefilled (tool_choice required or a named tool) the generated
+    // span IS the call body: force it to a schema-valid JSON call. auto stays
+    // unconstrained, like vLLM (the XML grammar below never fires on JSON).
+    if (toolFormat == model::ChatTemplate::ToolFormat::HermesJson) {
+        if (toolChoice != "required" || forcedToolOpener.empty()) {
+            return nullptr;
+        }
+        return model::ToolCallConstraint::forHermesJsonCall(tools, tok);
     }
     // 8.19.13.3: trigger-dispatched for BOTH auto and required. The
     // QwenChatML "required" forced-opener prefills only `<tool_call>\n` (see
@@ -138,10 +149,11 @@ inline std::shared_ptr<model::ToolCallConstraint> makeToolConstraint(
 /// and the JSON grammar wins (no <think> can be emitted).
 inline std::shared_ptr<model::ToolCallConstraint> makeDecodeConstraint(
         std::span<const model::ToolSpec> tools, const std::string& toolChoice,
+        model::ChatTemplate::ToolFormat toolFormat, std::string_view forcedToolOpener,
         ResponseFormat responseFormat, std::string_view jsonSchema,
         const model::Tokenizer& tok) {
     if (!tools.empty()) {
-        return makeToolConstraint(tools, tok, toolChoice);
+        return makeToolConstraint(tools, tok, toolChoice, toolFormat, forcedToolOpener);
     }
     if (!toolGrammarEnabled()) { return nullptr; }
     if (responseFormat == ResponseFormat::JsonObject) {
@@ -932,6 +944,9 @@ void ChatCompletionHandler::handleBlocking(const ChatRequest& cr,
                                       stopIds, tenant, onToken,
                                       makeDecodeConstraint(
                                           cr.tools, cr.toolChoice,
+                                          model::ChatTemplate::toolFormatFromArch(
+                                              engine.config().architecture),
+                                          forcedToolOpener,
                                           cr.responseFormat, cr.jsonSchema,
                                           tok),
                                       cr.logprobs ? &lpVec : nullptr,
@@ -1453,6 +1468,7 @@ void ChatCompletionHandler::handleStream(const ChatRequest& cr,
     state->toolParser       = ToolCallParserRegistry::instance().resolve(
         engine.config().toolCallParser, engine.config().architecture);
     state->toolChoice       = cr.toolChoice;
+    state->forcedToolOpener = forcedToolOpener;
     state->responseFormat   = cr.responseFormat;
     state->jsonSchema       = cr.jsonSchema;
     state->logprobsWanted   = cr.logprobs;
@@ -1967,6 +1983,8 @@ bool ChatCompletionHandler::runStreamSession(
                                               makeDecodeConstraint(
                                                   state->toolSpecs,
                                                   state->toolChoice,
+                                                  state->toolFormat,
+                                                  state->forcedToolOpener,
                                                   state->responseFormat,
                                                   state->jsonSchema, tok),
                                               /*outLp=*/nullptr,

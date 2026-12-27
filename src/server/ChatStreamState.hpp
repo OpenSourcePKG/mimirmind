@@ -84,6 +84,9 @@ struct ChatStreamState {
     // 8.19.13.3: needed to build the primary-decode grammar constraint with
     // the right root ("required" prefills the opener → body-rooted).
     std::string                   toolChoice;
+    // 8.25.12: the prefilled tool-call opener ("<tool_call>\n" for required),
+    // empty when nothing was prefilled — picks the Hermes JSON call grammar.
+    std::string                   forcedToolOpener;
     // 8.19.13.4: response_format JSON enforcement on the streaming path.
     ResponseFormat                responseFormat{ResponseFormat::Text};
     std::string                   jsonSchema;

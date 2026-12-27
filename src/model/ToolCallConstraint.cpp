@@ -638,6 +638,77 @@ ToolCallConstraint::forResponseFormatJson(const Tokenizer& tok,
     return c;
 }
 
+std::shared_ptr<ToolCallConstraint>
+ToolCallConstraint::forHermesJsonCall(std::span<const ToolSpec> tools,
+                                      const Tokenizer& tok) {
+    if (tools.empty()) { return nullptr; }
+
+    // JSON Schema of one call: {"name": const, "arguments": parameters}; one
+    // anyOf alternative per offered tool, so NAME and the argument schema are
+    // forced together (an argument object of tool A can never follow name B).
+    // ordered_json: xgrammar forces properties in schema order, so "name" must
+    // stay before "arguments" and the client's parameter order must survive
+    // (plain json sorts keys alphabetically).
+    using ojson = nlohmann::ordered_json;
+    ojson alts = ojson::array();
+    for (const ToolSpec& s : tools) {
+        const ojson t = ojson::parse(s.toolJson, nullptr, false);
+        ojson params = ojson{{"type", "object"}};
+        if (!t.is_discarded() && t.contains("function") && t["function"].is_object()
+            && t["function"].contains("parameters")
+            && t["function"]["parameters"].is_object()) {
+            params = t["function"]["parameters"];
+        }
+        alts.push_back(ojson{
+            {"type", "object"},
+            {"properties", {{"name", {{"const", s.name}}}, {"arguments", params}}},
+            {"required", ojson::array({"name", "arguments"})},
+        });
+    }
+    const ojson schema = alts.size() == 1 ? alts[0] : ojson{{"anyOf", alts}};
+    const std::string schemaStr = schema.dump();
+
+    auto c     = std::shared_ptr<ToolCallConstraint>(new ToolCallConstraint());
+    c->_impl   = std::make_unique<Impl>();
+    auto& impl = *c->_impl;
+    impl.tctx  = tokContext(tok);
+    impl.vocab = impl.tctx->vocab;
+
+    // Cache key distinct from the XML tool EBNF and the response_format keys.
+    const std::string key = "\x02hermes\x02" + schemaStr;
+    try {
+        auto& tc = *impl.tctx;
+        std::lock_guard<std::mutex> lk{tc.compileMtx};
+        const auto cit = tc.compiledCache.find(key);
+        if (cit != tc.compiledCache.end()) {
+            impl.compiled = cit->second;
+        } else {
+            // any_whitespace like vLLM's xgrammar backend, capped so a greedy
+            // decode cannot spin in a whitespace run; strict = no properties
+            // outside the schema. The closer is part of the grammar, so the
+            // block always parses.
+            const xgrammar::Grammar body = xgrammar::Grammar::FromJSONSchema(
+                schemaStr, /*any_whitespace=*/true, /*indent=*/std::nullopt,
+                /*separators=*/std::nullopt, /*strict_mode=*/true,
+                /*max_whitespace_cnt=*/8);
+            const xgrammar::Grammar closer =
+                xgrammar::Grammar::FromEBNF("root ::= \"\\n</tool_call>\"\n", "root");
+            impl.compiled = std::make_shared<xgrammar::CompiledGrammar>(
+                tc.compiler->CompileGrammar(xgrammar::Grammar::Concat({body, closer})));
+            tc.compiledCache.emplace(key, impl.compiled);
+            MM_LOG_INFO("tgram", "compiled Hermes JSON tool-call grammar ({} tools, {} cached)",
+                        tools.size(), tc.compiledCache.size());
+        }
+    } catch (const std::exception& e) {
+        MM_LOG_WARN("tgram", "Hermes JSON tool-call grammar compile failed: {}", e.what());
+        return nullptr;
+    }
+    impl.bitmask.assign(static_cast<std::size_t>((impl.vocab + 31) / 32), 0);
+    impl.matcher = std::make_unique<xgrammar::GrammarMatcher>(*impl.compiled);
+    impl.active  = true;
+    return c;
+}
+
 ToolCallConstraint::~ToolCallConstraint() = default;
 ToolCallConstraint::ToolCallConstraint(ToolCallConstraint&&) noexcept = default;
 ToolCallConstraint&

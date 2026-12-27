@@ -61,6 +61,15 @@ public:
     static std::shared_ptr<ToolCallConstraint> forResponseFormatJson(
         const Tokenizer& tok, std::string_view jsonSchema);
 
+    /// 8.25.12 — Hermes JSON call body for tool_choice "required" / a named
+    /// tool (Kolibri-1, Qwen2.5): `<tool_call>\n` is prefilled into the prompt,
+    /// so the grammar is rooted at token 0 and forces
+    /// `{"name": <offered tool>, "arguments": <that tool's JSON schema>}`
+    /// followed by `\n</tool_call>` — like vLLM's structured-output path for
+    /// required. Returns nullptr if nothing compiles (sampler untouched).
+    static std::shared_ptr<ToolCallConstraint> forHermesJsonCall(
+        std::span<const ToolSpec> tools, const Tokenizer& tok);
+
     ~ToolCallConstraint();
     ToolCallConstraint(ToolCallConstraint&&) noexcept;
     ToolCallConstraint& operator=(ToolCallConstraint&&) noexcept;
