@@ -1416,3 +1416,15 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
   the 5.34.15.6 engine bug.
 - Revised handoff v2 written (Synaipse handoffs/pegenaut); sending it is the user's call. Rune
   7.4.4.5 stays parked.
+
+## 2026-12-27 14:13 — 8.25.11 leading `<think>` stripped from reasoning_content (commit 2969d48) — GB10 prod
+
+- Kolibri-1 with `enable_thinking:true`: its Jinja template pre-opens `<think>` only when
+  thinking is off, so the model writes the opener itself and it landed in `reasoning_content`.
+  The cleaner now drops one leading opener (streaming and blocking), like vLLM's Qwen3 parser.
+- Gate (binary 2d5fd63b): thinkprobe old 1/4 -> new 4/4 (stream == blocking, thinking-off and
+  finish=length unchanged); SSE anchor kolibri1 IDENTICAL; Pegenaut old 106/120 and fixed5
+  116/116, 0 regressions; 0 illegal. Text path only, no compute change.
+- LIVE 14:13: binary 2d5fd63b, env unchanged (warm slot 1). Rollback:
+  `build-cudnn/mimirmind.prodbak_82511` (= 1f84b0b8), script `backup-53415/restore82511.sh`.
+  Live verify: thinkprobe 4/4, seq P/P' correct (cached 460), 0 illegal, hugin running.
