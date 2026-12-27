@@ -551,6 +551,49 @@ TEST(responseCleaner_qwen_thinkTagsSplitAcrossTokens) {
     EXPECT_EQ(out, std::string{"Paris"});
 }
 
+TEST(responseCleaner_qwen_dropsRepeatedThinkOpener) {
+    // Kolibri-1 (Jinja, enable_thinking:true): the template does not pre-open
+    // <think>, the model writes it itself, split across tokens. The opener must
+    // not reach reasoning_content (vLLM's Qwen3 reasoning parser strips it).
+    using mimirmind::model::ChatTemplate;
+    using mimirmind::model::ResponseCleaner;
+    ResponseCleaner c{ChatTemplate::Style::QwenChatML, /*thinkId=*/1, -1};
+
+    std::string out;
+    std::string reasoning;
+    for (const char* piece : {"<", "t", "h", "i", "nk>", "\n1. Analyze", " the task",
+                              "</think>", "\n\n", "42."}) {
+        std::string text{piece};
+        std::string r;
+        if (c.feed(kFakeTextId, text, r)) {
+            out.append(text);
+        }
+        reasoning.append(r);
+    }
+    std::string tail;
+    out.append(c.flush(tail));
+    reasoning.append(tail);
+    EXPECT_EQ(out, std::string{"42."});
+    EXPECT_EQ(reasoning, std::string{"\n1. Analyze the task"});
+}
+
+TEST(responseCleaner_qwen_keepsReasoningWithoutOpener) {
+    // A pre-opened block whose reasoning starts with ordinary text (or a '<'
+    // that is not "<think>") is passed through unchanged.
+    using mimirmind::model::ChatTemplate;
+    using mimirmind::model::ResponseCleaner;
+    ResponseCleaner c{ChatTemplate::Style::QwenChatML, /*thinkId=*/1, -1};
+
+    std::string reasoning;
+    for (const char* piece : {"\n", "<b> is bold", " markup</think>", "ok"}) {
+        std::string text{piece};
+        std::string r;
+        (void)c.feed(kFakeTextId, text, r);
+        reasoning.append(r);
+    }
+    EXPECT_EQ(reasoning, std::string{"\n<b> is bold markup"});
+}
+
 // 8.25.9 — HermesToolCallStreamer: incremental Hermes-JSON tool-call streaming.
 namespace {
 /// Feed `full` to the streamer in `step`-byte growth steps (the detector buffer
@@ -803,6 +846,24 @@ TEST(cleanResponse_qwen_closedThinkSplits) {
         &reasoning, /*thinkPreOpened=*/true);
     EXPECT_EQ(out, std::string{"The answer."});
     EXPECT_EQ(reasoning, std::string{"let me reason"});
+}
+
+TEST(cleanResponse_qwen_dropsRepeatedThinkOpener) {
+    // Blocking counterpart of responseCleaner_qwen_dropsRepeatedThinkOpener.
+    using mimirmind::model::ChatTemplate;
+    std::string reasoning;
+    const std::string out = ChatTemplate::cleanResponse(
+        ChatTemplate::Style::QwenChatML, "<think>\nlet me reason</think>\n\n42.",
+        &reasoning, /*thinkPreOpened=*/true);
+    EXPECT_EQ(out, std::string{"42."});
+    EXPECT_EQ(reasoning, std::string{"\nlet me reason"});
+
+    std::string unclosed;
+    const std::string none = ChatTemplate::cleanResponse(
+        ChatTemplate::Style::QwenChatML, "<think>\nstill reasoning", &unclosed,
+        /*thinkPreOpened=*/true);
+    EXPECT_TRUE(none.empty());
+    EXPECT_EQ(unclosed, std::string{"\nstill reasoning"});
 }
 
 TEST(cleanResponse_qwen_unclosedPreOpenedIsAllReasoning) {

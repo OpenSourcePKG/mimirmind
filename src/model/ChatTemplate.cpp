@@ -306,6 +306,20 @@ bool stripTrailing(std::string& s, std::string_view needle) {
     return true;
 }
 
+/// Reasoning of a pre-opened block may start by repeating the opener
+/// ("<think>\n…") when the chat template did not pre-open it (Kolibri-1 Jinja
+/// with enable_thinking:true). Drop it, like vLLM's Qwen3 reasoning parser.
+void stripLeadingThinkOpen(std::string& s) {
+    constexpr std::string_view kOpen{"<think>"};
+    std::size_t i = 0;
+    while (i < s.size() && (s[i] == '\n' || s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) {
+        ++i;
+    }
+    if (std::string_view{s}.substr(i, kOpen.size()) == kOpen) {
+        s.erase(0, i + kOpen.size());
+    }
+}
+
 } // namespace
 
 std::string
@@ -326,6 +340,7 @@ ChatTemplate::cleanResponse(Style style, std::string_view text,
             if (end != std::string::npos) {
                 if (reasoningOut != nullptr) {
                     *reasoningOut = out.substr(0, end);
+                    stripLeadingThinkOpen(*reasoningOut);
                 }
                 out.erase(0, end + kThinkEnd.size());
                 while (!out.empty() && (out.front() == '\n' || out.front() == ' ' ||
@@ -346,6 +361,7 @@ ChatTemplate::cleanResponse(Style style, std::string_view text,
             if (thinkPreOpened) {
                 if (reasoningOut != nullptr) {
                     *reasoningOut = std::move(out);
+                    stripLeadingThinkOpen(*reasoningOut);
                 }
                 return std::string{};
             }

@@ -112,7 +112,8 @@ ResponseCleaner::ResponseCleaner(ChatTemplate::Style style,
     // inside the thinking block — start swallowing. Everything else (Qwen2/2.5,
     // Gemma) starts in pass-through.
     if (_style == ChatTemplate::Style::QwenChatML && _channelStartId >= 0) {
-        _thinkPhase = ThinkPhase::InThink;
+        _thinkPhase   = ThinkPhase::InThink;
+        _atThinkStart = true;
     }
 }
 
@@ -207,6 +208,23 @@ bool ResponseCleaner::feedQwenThink(std::string& text, std::string& reasoning) {
         progress = false;
 
         if (_thinkPhase == ThinkPhase::InThink) {
+            if (_atThinkStart) {
+                // Drop an opener the model repeats at the start of a pre-opened
+                // block; hold while the head can still grow into one.
+                constexpr std::string_view kOpen{"<think>"};
+                std::size_t i = 0;
+                while (i < _pending.size() && isAsciiWs(_pending[i])) {
+                    ++i;
+                }
+                const std::string_view head = std::string_view{_pending}.substr(i);
+                if (head.size() < kOpen.size() && kOpen.substr(0, head.size()) == head) {
+                    break;   // whitespace or a partial "<think" so far: wait
+                }
+                if (head.substr(0, kOpen.size()) == kOpen) {
+                    _pending.erase(0, i + kOpen.size());
+                }
+                _atThinkStart = false;
+            }
             const std::size_t close = _pending.find(_thinkClose);
             if (close == std::string::npos) {
                 // Stream out the reasoning so far, holding back a tail that could

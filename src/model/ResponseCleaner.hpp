@@ -123,6 +123,11 @@ private:
     // dropping incoming text (the role word) across feeds until the newline lands.
     bool                _inRoleHeader {false};
     ThinkPhase          _thinkPhase   {ThinkPhase::Done};
+    // Start of a PRE-OPENED reasoning block: the response may still repeat the
+    // opener itself ("<think>\n…"), e.g. a Jinja template that does not
+    // pre-open <think> for enable_thinking:true (Kolibri-1). Drop it once, like
+    // vLLM's Qwen3 reasoning parser strips a start token found in the output.
+    bool                _atThinkStart {false};
     std::string         _pending;
     // Closer string for the currently-open reasoning block. Normally the real
     // "</think>", but a hallucinated pseudo special-token opener (<|WORD_start|>)
