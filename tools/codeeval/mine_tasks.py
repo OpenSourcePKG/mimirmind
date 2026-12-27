@@ -57,9 +57,16 @@ def export(repo, commit, dest):
     os.makedirs(dest, exist_ok=True)
     tar = subprocess.run(["git", "-C", repo, "archive", commit], capture_output=True, check=True)
     subprocess.run(["tar", "-x", "-C", dest], input=tar.stdout, check=True)
+    # A real node_modules dir whose entries link into the checkout's: packages stay
+    # shared and untouched, while tools that write caches into node_modules
+    # (vitest's .vite-temp) write into the scratch dir instead of the repo.
     nm = os.path.join(repo, "node_modules")
-    if os.path.isdir(nm) and not os.path.exists(os.path.join(dest, "node_modules")):
-        os.symlink(nm, os.path.join(dest, "node_modules"))
+    local = os.path.join(dest, "node_modules")
+    if os.path.isdir(nm) and not os.path.exists(local):
+        os.mkdir(local)
+        for entry in os.listdir(nm):
+            if not entry.startswith(".vite"):
+                os.symlink(os.path.join(nm, entry), os.path.join(local, entry))
 
 
 def overlay(repo, commit, files, dest):

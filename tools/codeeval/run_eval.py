@@ -83,8 +83,13 @@ def tool_key(block):
                         .encode()).hexdigest()
 
 
+def repo_node_modules(task, args):
+    """The checkout's node_modules the task dir links into (mounted read-only)."""
+    return os.path.realpath(os.path.join(os.path.expanduser(args.root), task["repo"], "node_modules"))
+
+
 def run_claude(task, work, args, cfg_dir):
-    nm = os.path.realpath(os.path.join(work, "node_modules"))
+    nm = repo_node_modules(task, args)
     name = f"codeeval-{os.getpid()}-{task['id']}"
     envs = {"HOME": cfg_dir, "CLAUDE_CONFIG_DIR": cfg_dir,
             "ANTHROPIC_BASE_URL": f"http://{args.bridge_host}:{args.port}",
@@ -128,7 +133,7 @@ def run_claude(task, work, args, cfg_dir):
 
 def sandbox_tests(task, work, args):
     """Grade in the sandbox too: the tests now execute model-written code."""
-    nm = os.path.realpath(os.path.join(work, "node_modules"))
+    nm = repo_node_modules(task, args)
     cmd = ["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
            "--memory", "8g", "--pids-limit", "512", "-e", "CI=1", "-e", "FORCE_COLOR=0",
            "-e", f"HOME={work}", "-v", f"{work}:{work}", "-v", f"{nm}:{nm}:ro",
@@ -238,8 +243,10 @@ def main():
     ap.add_argument("--limit", type=int)
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--task-timeout", type=int, default=900, help="seconds per task")
+    ap.add_argument("--oracle", action="store_true",
+                    help="only check the grading: each task must fail without and pass with its fix")
     args = ap.parse_args()
-    if not args.upstream or not args.key:
+    if not args.oracle and (not args.upstream or not args.key):
         ap.error("--upstream and --key (or CODEEVAL_UPSTREAM / CODEEVAL_KEY) are required")
 
     data = os.path.expanduser(args.data)
@@ -248,6 +255,8 @@ def main():
         tasks = [t for t in tasks if t["id"] in args.task]
     if args.limit:
         tasks = tasks[:args.limit]
+    if args.oracle:
+        return oracle_check(tasks, args)
     out_dir = os.path.join(data, "results", args.model)
     os.makedirs(out_dir, exist_ok=True)
     bif = start_bifrost(args, os.path.join(out_dir, "bifrost.log"))
@@ -260,6 +269,29 @@ def main():
     finally:
         os.killpg(bif.pid, signal.SIGTERM)
     summarize(out_dir)
+
+
+def oracle_check(tasks, args):
+    """Grade every task in the sandbox without and with the real fix: it must fail
+    without and pass with, or the harness (not the model) is broken."""
+    root, bad = os.path.expanduser(args.root), 0
+    for task in tasks:
+        repo = os.path.join(root, task["repo"])
+        work = tempfile.mkdtemp(prefix=f"codeeval-oracle-{task['id']}-")
+        try:
+            export(repo, task["parent"], work)
+            overlay(repo, task["commit"], task["test_files"], work)
+            before, _ = sandbox_tests(task, work, args)
+            overlay(repo, task["commit"], task["code_files"], work)
+            after, tail = sandbox_tests(task, work, args)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        ok = (not before) and after
+        bad += not ok
+        print(f"ORACLE {'OK ' if ok else 'BAD'} {task['id']:28s} without_fix={'pass' if before else 'fail'} "
+              f"with_fix={'pass' if after else 'fail'}" + ("" if ok else f" | {tail[-200:]!r}"), flush=True)
+    print(f"ORACLE {len(tasks) - bad}/{len(tasks)}")
+    return 1 if bad else 0
 
 
 def summarize(out_dir):
