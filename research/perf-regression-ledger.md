@@ -1428,3 +1428,23 @@ session 0.27 GB, unknown 61 -> 2.9 GB.
 - LIVE 14:13: binary 2d5fd63b, env unchanged (warm slot 1). Rollback:
   `build-cudnn/mimirmind.prodbak_82511` (= 1f84b0b8), script `backup-53415/restore82511.sh`.
   Live verify: thinkprobe 4/4, seq P/P' correct (cached 460), 0 illegal, hugin running.
+
+## 2026-12-27 20:18 — 8.25.12 Hermes JSON grammar for tool_choice required + 8.25.14 dialect-aware salvage (commits 3e6ea83, b4b0a22) — GB10 prod
+
+- 8.25.12: with `<tool_call>\n` prefilled (required / named tool) the Hermes JSON call is forced
+  to `{"name": <offered>, "arguments": <schema>}` + `\n</tool_call>` (xgrammar FromJSONSchema +
+  Concat). Hermes `auto` now runs without a grammar (the XML TagDispatch never fired on JSON).
+- 8.25.14: the salvage re-decode prefills `<tool_call>\n` and uses the Hermes grammar on Hermes
+  models instead of the XML opener; XML models unchanged. GenerateParams in its own header.
+- Gate (binary 75e32d86): forced tool calls 6/6 (old binary also 6/6 on these prompts, calls
+  identical: a guarantee, not a measured fix); 18 tool cases and all email-summary cases
+  (3-mail thread in Pegenaut format, long mail, thread with tools, follow-up) byte-identical old
+  vs new, blocking and stream; auto write_file decode 32.5 tok/s old and new; thinkprobe 4/4; SSE
+  anchor IDENTICAL; Pegenaut old 106/120 and fixed5 116/116, 0 regressions; 0 illegal. Salvage
+  could not be provoked on Kolibri (it calls tools directly), covered by a unit test.
+- Pre-existing, not a regression: a greedy resend of the same prompt (stream right after blocking)
+  resumes from the warm slot and words the summary differently; both versions carry the same facts.
+- LIVE 20:18: binary 75e32d86, env unchanged. Rollback `build-cudnn/mimirmind.prodbak_82514`
+  (= 2d5fd63b), script `backup-53415/restore82514.sh`. Live verify: Laya /v1/systemone unchanged,
+  email summaries byte-identical to the gate run, forced 6/6, thinkprobe 4/4, 13 warm hits,
+  0 illegal, hugin running. Probes: backup-53415/{emailprobe,reqprobe,salvprobe,layacheck}.py.
