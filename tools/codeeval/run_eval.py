@@ -211,10 +211,23 @@ def analyse(events):
     return m
 
 
+def bifrost_says(log_path, offset, needle):
+    """True when Bifröst logged `needle` after `offset` (i.e. during this task). A prompt the
+    upstream rejects as too long is a model/context limit, so it is graded, not dropped."""
+    try:
+        with open(log_path, errors="replace") as fh:
+            fh.seek(offset)
+            return needle in fh.read()
+    except OSError:
+        return False
+
+
 def run_task(task, args, root, out_dir):
     repo = os.path.join(root, task["repo"])
     work = tempfile.mkdtemp(prefix=f"codeeval-{task['id']}-")
     cfg = tempfile.mkdtemp(prefix="codeeval-cfg-")
+    blog = os.path.join(out_dir, "bifrost.log")
+    blog_at = os.path.getsize(blog) if os.path.exists(blog) else 0
     try:
         export(repo, task["parent"], work)
         overlay(repo, task["commit"], task["test_files"], work)
@@ -229,14 +242,15 @@ def run_task(task, args, root, out_dir):
         overlay(repo, task["commit"], task["test_files"], work)   # graded against the real tests
         solved, tail = sandbox_tests(task, work, args)
         metrics = analyse(events)
-        if metrics["ttft_cold"] is None:          # not one model token: a broken link, not a result
+        overflow = bifrost_says(blog, blog_at, "prompt too long")
+        if metrics["ttft_cold"] is None and not overflow:   # no model token: a broken link, not a result
             for suffix in (".json", ".events.jsonl"):
                 if os.path.exists(os.path.join(out_dir, task["id"] + suffix)):
                     os.remove(os.path.join(out_dir, task["id"] + suffix))
             return {"infra_error": True}
         rec = {"task": task["id"], "model": args.model, "solved": solved, "wall_s": round(wall, 1),
                "timed_out": timed_out, "changed_files": len(changed), "touched_tests": touched_tests,
-               **metrics, "test_tail": tail[-600:]}
+               "context_overflow": overflow, **metrics, "test_tail": tail[-600:]}
         with open(os.path.join(out_dir, f"{task['id']}.json"), "w") as fh:
             json.dump(rec, fh, indent=1, ensure_ascii=False)
         with open(os.path.join(out_dir, f"{task['id']}.events.jsonl"), "w") as fh:
@@ -341,6 +355,7 @@ def summarize(out_dir):
          "invalid_tool_calls": sum(r["invalid_tool_calls"] for r in recs),
          "loops": sum(r["loops"] for r in recs), "timeouts": sum(r["timed_out"] for r in recs),
          "touched_tests": sum(bool(r["touched_tests"]) for r in recs),
+         "context_overflows": sum(bool(r.get("context_overflow")) for r in recs),
          "ttft_cold_median": med("ttft_cold"), "ttft_warm_median": med("ttft_warm_median"),
          "wall_median": med("wall_s")}
     json.dump(s, open(os.path.join(out_dir, "summary.json"), "w"), indent=1)
