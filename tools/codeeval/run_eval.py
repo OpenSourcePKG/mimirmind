@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import statistics
@@ -164,6 +165,21 @@ def sandbox_tests(task, work, args):
         return False, "timeout"
 
 
+LEAK_RE = re.compile(r"<tool_call>|</tool_call>|<function=|<parameter=|<tool_calls>|\{\"function\"\s*:")
+
+
+def leaked_tool_calls(events):
+    """Assistant text blocks that carry tool-call markup the server did not turn into a
+    tool_use block: the client sees prose, so the agent stalls or ends the task."""
+    n = 0
+    for _, ev in events:
+        if ev.get("type") == "assistant":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if b.get("type") == "text" and LEAK_RE.search(b.get("text") or ""):
+                    n += 1
+    return n
+
+
 def analyse(events):
     """Turns, tool calls, tool errors, loops and per-turn TTFT from stream-json events."""
     m = {"turns": 0, "tool_calls": 0, "tool_errors": 0, "invalid_tool_calls": 0, "loops": 0,
@@ -205,6 +221,7 @@ def analyse(events):
                         m["invalid_tool_calls"] += 1
         elif typ == "result":
             m["result"] = {k: ev.get(k) for k in ("subtype", "num_turns", "is_error")}
+    m["leaked_tool_calls"] = leaked_tool_calls(events)
     ttft = m.pop("ttft")
     m["ttft_cold"] = ttft[0] if ttft else None
     m["ttft_warm_median"] = statistics.median(ttft[1:]) if len(ttft) > 1 else None
@@ -282,10 +299,12 @@ def main():
     ap.add_argument("--max-turns", type=int, default=40)
     ap.add_argument("--task-timeout", type=int, default=900, help="seconds per task")
     ap.add_argument("--resume", action="store_true", help="skip tasks that already have a result")
+    ap.add_argument("--rescore", action="store_true",
+                    help="recompute event-derived counters of stored results, no model calls")
     ap.add_argument("--oracle", action="store_true",
                     help="only check the grading: each task must fail without and pass with its fix")
     args = ap.parse_args()
-    if not args.oracle and (not args.upstream or not args.key):
+    if not args.oracle and not args.rescore and (not args.upstream or not args.key):
         ap.error("--upstream and --key (or CODEEVAL_UPSTREAM / CODEEVAL_KEY) are required")
 
     data = os.path.expanduser(args.data)
@@ -297,6 +316,8 @@ def main():
     if args.oracle:
         return oracle_check(tasks, args)
     out_dir = os.path.join(data, "results", args.model)
+    if args.rescore:
+        return rescore(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     bif = start_bifrost(args, os.path.join(out_dir, "bifrost.log"))
     try:
@@ -342,6 +363,21 @@ def oracle_check(tasks, args):
     return 1 if bad else 0
 
 
+def rescore(out_dir):
+    for f in sorted(os.listdir(out_dir)):
+        if not f.endswith(".events.jsonl"):
+            continue
+        rec_path = os.path.join(out_dir, f[:-len(".events.jsonl")] + ".json")
+        if not os.path.exists(rec_path):
+            continue
+        events = [(0.0, json.loads(l)) for l in open(os.path.join(out_dir, f)) if l.strip()]
+        rec = json.load(open(rec_path))
+        rec["leaked_tool_calls"] = leaked_tool_calls(events)
+        with open(rec_path, "w") as fh:
+            json.dump(rec, fh, indent=1, ensure_ascii=False)
+    summarize(out_dir)
+
+
 def summarize(out_dir):
     recs = [json.load(open(os.path.join(out_dir, f))) for f in sorted(os.listdir(out_dir))
             if f.endswith(".json") and not f.startswith("summary")]
@@ -355,6 +391,8 @@ def summarize(out_dir):
          "invalid_tool_calls": sum(r["invalid_tool_calls"] for r in recs),
          "loops": sum(r["loops"] for r in recs), "timeouts": sum(r["timed_out"] for r in recs),
          "touched_tests": sum(bool(r["touched_tests"]) for r in recs),
+         "leaked_tool_calls": sum(r.get("leaked_tool_calls", 0) for r in recs),
+         "tasks_with_leaks": sum(bool(r.get("leaked_tool_calls")) for r in recs),
          "context_overflows": sum(bool(r.get("context_overflow")) for r in recs),
          "ttft_cold_median": med("ttft_cold"), "ttft_warm_median": med("ttft_warm_median"),
          "wall_median": med("wall_s")}
