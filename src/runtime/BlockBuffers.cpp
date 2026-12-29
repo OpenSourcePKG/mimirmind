@@ -50,7 +50,8 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
     const std::size_t ffScratch = std::max({
         static_cast<std::size_t>(config.feedForwardLength),
         static_cast<std::size_t>(config.expertFeedForwardLength),
-        static_cast<std::size_t>(config.expertSharedFeedForwardLength)});
+        static_cast<std::size_t>(config.expertSharedFeedForwardLength),
+        static_cast<std::size_t>(config.denseLeadFeedForwardLength)});
 
     const std::size_t qBytes            = maxT * b.q_dim   * sizeof(float);
     const std::size_t normBytes         = maxT * b.d_model * sizeof(float);
@@ -70,6 +71,12 @@ BlockBuffers allocBlockBuffers(compute::ComputeOps&    ops,
     b.upOut         = ops.allocate(upOutBytes);
     b.matmulScratch = ops.allocate(matmulScratchBytes);
     b.scoreScratch  = ops.allocate(scoreScratchBytes);
+    // 5.40.5 Bienenelfe-1.1 sparse attention: index scores [maxT, maxSeq] and
+    // the selected key positions [maxT, topK]. Kernel-only, so device memory.
+    if (config.indexTopK > 0) {
+        b.sparseScores = dev(maxT * maxSeq * sizeof(float));
+        b.sparseIdx    = dev(maxT * config.indexTopK * sizeof(std::int32_t));
+    }
     // Q8_0 dp4a decode path: int8-quantized activation row + its per-row
     // scale (xQuantI8Async -> matmulDp4aAsync). Sized for the widest GEMV
     // input this backend feeds through it (d_model or the FFN width).

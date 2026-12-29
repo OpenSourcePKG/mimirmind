@@ -55,6 +55,9 @@ struct BlockBuffers {
     ComputeBuffer upOut;         // [maxT, ff_dim]
     ComputeBuffer matmulScratch; // max(d_model, q_dim, ff_dim)
     ComputeBuffer scoreScratch;  // [maxSeq]
+    // 5.40.5 Bienenelfe-1.1 sparse attention (empty on every other arch).
+    ComputeBuffer sparseScores;  // [maxT, maxSeq] index scores
+    ComputeBuffer sparseIdx;     // [maxT, indexTopK] int32 selected key positions
 
     // Fused QKV: staging output for the concatenated matmul, split by a
     // downstream kernel into qBuf / kSlot / vSlot. Sized for the widest

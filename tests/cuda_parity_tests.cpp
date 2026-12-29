@@ -4638,6 +4638,185 @@ TEST(fp4_tc_decode_m_sweep_bench) {
 }
 #endif // MIMIRMIND_HAVE_CUTLASS_MOE
 
+// ---- 5.40.5 Bienenelfe-1.1 sparse attention ------------------------------
+
+namespace {
+
+// Host NVFP4 round-trip of one group of 16 (reference for nvfp4_round_rows):
+// scale = e4m3(max(amax/6, 2^-9)) (RNE, by search over the E4M3 codes),
+// value = scale * e2m1(x / scale) (RNE onto {0,.5,1,1.5,2,3,4,6}).
+float hostE4m3Round(float x) {
+    float best = 0.0F, bestErr = std::numeric_limits<float>::infinity();
+    int bestCode = 0;
+    for (int c = 0; c < 0x7F; ++c) {   // 0x7F = NaN
+        const float v = ::mimirmind::core::modelopt::e4m3ToFloat(static_cast<std::uint8_t>(c));
+        const float err = std::fabs(v - x);
+        if (err < bestErr || (err == bestErr && (c % 2 == 0) && (bestCode % 2 != 0))) {
+            best = v; bestErr = err; bestCode = c;
+        }
+    }
+    return best;
+}
+
+float hostE2m1Round(float v) {
+    const float a = std::fabs(v);
+    float r;
+    if      (a <= 0.25F) r = 0.0F;
+    else if (a <  0.75F) r = 0.5F;
+    else if (a <= 1.25F) r = 1.0F;
+    else if (a <  1.75F) r = 1.5F;
+    else if (a <= 2.5F)  r = 2.0F;
+    else if (a <  3.5F)  r = 3.0F;
+    else if (a <= 5.0F)  r = 4.0F;
+    else                 r = 6.0F;
+    return v < 0.0F ? -r : r;
+}
+
+void hostNvfp4Round(float* x, std::size_t n) {
+    for (std::size_t g = 0; g < n / 16; ++g) {
+        float* p = x + g * 16;
+        float amax = 0.0F;
+        for (int i = 0; i < 16; ++i) amax = std::max(amax, std::fabs(p[i]));
+        const float sc = hostE4m3Round(std::max(amax / 6.0F, 1.0F / 512.0F));
+        for (int i = 0; i < 16; ++i) p[i] = sc * hostE2m1Round(p[i] / sc);
+    }
+}
+
+} // namespace
+
+TEST(cuda_nvfp4_round_rows_parity) {
+    CudaComputeContext ctx{};
+    GpuOps ops{ctx};
+    const std::size_t n = 16 * 257;
+    auto x = randVec(n, 0x4e5f1u);
+    for (std::size_t i = 0; i < n; ++i) {
+        x[i] *= std::pow(2.0F, static_cast<float>(static_cast<int>(i / 16) % 24) - 14.0F);
+    }
+    auto ref = x;
+    hostNvfp4Round(ref.data(), n);
+    auto d = toDevice(ops, x);
+    ops.nvfp4RoundRowsAsync(static_cast<float*>(d.get()), n);
+    ops.flush();
+    auto got = fromDevice(ops, d.get(), n);
+    std::size_t bad = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::fabs(got[i] - ref[i]) > 1e-6F * std::max(1.0F, std::fabs(ref[i]))) ++bad;
+    }
+    EXPECT_EQ(bad, std::size_t{0});
+}
+
+namespace {
+
+// Sparse-attention check for one (T, positionOffset) case. The GPU picks the
+// top-k; ties at the k-th score (ReLU zeros) may be broken either way, so the
+// check is (1) the GPU set is a valid top-k of the host scores and (2) the GPU
+// attention equals host attention over the GPU-selected keys + sinks + recent.
+void runSparseCase(GpuOps& ops, std::size_t T, std::size_t posOff, std::uint32_t seed) {
+    const std::size_t H = 8, Hkv = 2, D = 32, nRoute = H / Hkv;
+    const std::size_t nSink = 2, nLocal = 4, topK = 8;
+    const std::size_t total = posOff + T;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(D));
+    auto q = randVec(T * H * D, seed);
+    auto k = randVec(total * Hkv * D, seed + 1);
+    auto v = randVec(total * Hkv * D, seed + 2);
+
+    auto dq = toDevice(ops, q);
+    auto dk = toDevice(ops, k);
+    auto dv = toDevice(ops, v);
+    auto dScores = ops.allocate(T * total * sizeof(float));
+    auto dIdx    = ops.allocate(T * topK * sizeof(std::int32_t));
+    auto dOut    = ops.allocate(T * H * D * sizeof(float));
+    ops.sparseIndexSelectAsync(static_cast<const float*>(dq.get()), dk.get(),
+                               ::mimirmind::runtime::KvDtype::F32, T, posOff, H, Hkv, D,
+                               nRoute, nSink, nLocal, topK,
+                               static_cast<float*>(dScores.get()), total,
+                               static_cast<std::int32_t*>(dIdx.get()));
+    ops.attentionSparseAsync(static_cast<const float*>(dq.get()), dk.get(), dv.get(),
+                             ::mimirmind::runtime::KvDtype::F32, T, H, Hkv, D, posOff,
+                             scale, static_cast<const std::int32_t*>(dIdx.get()), nSink,
+                             nLocal, topK, static_cast<float*>(dOut.get()));
+    ops.flush();
+    const auto idx = fromDeviceI32(ops, dIdx.get(), T * topK);
+    const auto got = fromDevice(ops, dOut.get(), T * H * D);
+
+    std::size_t badSel = 0, badOut = 0, sparseRows = 0;
+    for (std::size_t r = 0; r < T; ++r) {
+        const std::size_t p = posOff + r;
+        std::vector<std::size_t> keys;
+        if (p + 1 <= nSink + topK + nLocal) {
+            for (std::size_t j = 0; j <= p; ++j) keys.push_back(j);
+        } else {
+            ++sparseRows;
+            // Host scores with NVFP4-rounded routing queries.
+            std::vector<float> qr(q.begin() + static_cast<long>(r * H * D),
+                                  q.begin() + static_cast<long>(r * H * D + nRoute * D));
+            hostNvfp4Round(qr.data(), qr.size());
+            std::vector<float> sc(total, -1.0F);
+            for (std::size_t j = nSink; j + nLocal <= p; ++j) {
+                float s = 0.0F;
+                for (std::size_t h = 0; h < nRoute; ++h) {
+                    float acc = 0.0F;
+                    for (std::size_t d = 0; d < D; ++d) acc += qr[h * D + d] * k[j * Hkv * D + d];
+                    s += std::max(acc, 0.0F);
+                }
+                sc[j] = s;
+            }
+            std::vector<float> sorted;
+            for (std::size_t j = nSink; j + nLocal <= p; ++j) sorted.push_back(sc[j]);
+            std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+            const float thr = sorted[topK - 1];
+            std::vector<char> seen(total, 0);
+            for (std::size_t i = 0; i < topK; ++i) {
+                const int j = idx[r * topK + i];
+                if (j < static_cast<int>(nSink) || static_cast<std::size_t>(j) + nLocal > p ||
+                    seen[static_cast<std::size_t>(j)] ||
+                    sc[static_cast<std::size_t>(j)] < thr - 1e-4F * std::max(1.0F, thr)) {
+                    ++badSel;
+                    continue;
+                }
+                seen[static_cast<std::size_t>(j)] = 1;
+                keys.push_back(static_cast<std::size_t>(j));
+            }
+            for (std::size_t j = 0; j < nSink; ++j) keys.push_back(j);
+            for (std::size_t j = p + 1 - nLocal; j <= p; ++j) keys.push_back(j);
+        }
+        for (std::size_t h = 0; h < H; ++h) {
+            const std::size_t hk = h * Hkv / H;
+            std::vector<float> w(keys.size());
+            float mx = -std::numeric_limits<float>::infinity();
+            for (std::size_t i = 0; i < keys.size(); ++i) {
+                float acc = 0.0F;
+                for (std::size_t d = 0; d < D; ++d)
+                    acc += q[(r * H + h) * D + d] * k[(keys[i] * Hkv + hk) * D + d];
+                w[i] = acc * scale;
+                mx = std::max(mx, w[i]);
+            }
+            float sum = 0.0F;
+            for (auto& x : w) { x = std::exp(x - mx); sum += x; }
+            for (std::size_t d = 0; d < D; ++d) {
+                float acc = 0.0F;
+                for (std::size_t i = 0; i < keys.size(); ++i)
+                    acc += w[i] * v[(keys[i] * Hkv + hk) * D + d];
+                if (std::fabs(got[(r * H + h) * D + d] - acc / sum) > 2e-4F) ++badOut;
+            }
+        }
+    }
+    std::printf("[sparse] T=%zu posOff=%zu sparseRows=%zu badSel=%zu badOut=%zu\n",
+                T, posOff, sparseRows, badSel, badOut);
+    EXPECT_EQ(badSel, std::size_t{0});
+    EXPECT_EQ(badOut, std::size_t{0});
+}
+
+} // namespace
+
+TEST(cuda_sparse_attention_parity) {
+    CudaComputeContext ctx{};
+    GpuOps ops{ctx};
+    runSparseCase(ops, /*T=*/1,  /*posOff=*/63, 0x5a01u);   // decode, sparse
+    runSparseCase(ops, /*T=*/40, /*posOff=*/0,  0x5a02u);   // prefill, dense -> sparse
+    runSparseCase(ops, /*T=*/17, /*posOff=*/90, 0x5a03u);   // chunk, all sparse
+}
+
 int main() {
     return mm::test::run();
 }

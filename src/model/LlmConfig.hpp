@@ -297,6 +297,35 @@ struct LlmConfig {
     // `n_kv_from_start - (is_swa(il) ? 2 : 1)`.
     std::uint32_t sharedKvLayers    {0};
 
+    // --- Bienenelfe-1.1 (`kolibri1_1`) sparse attention (roadmap 5.40) -----
+    // All empty / zero on every other arch, so they are byte-unaffected.
+    //
+    // `kvSourceLayer`: empty = every layer owns its K/V. Otherwise size ==
+    // blockCount and entry b is the layer whose K/V cache block b attends over
+    // (== b for a layer that projects and writes its own K/V). Unlike Gemma 4's
+    // suffix-based `sharedKvLayers`, the map is arbitrary (Bienenelfe-1.1: 9,14,49
+    // read layer 4; 34,39,44 read layer 29).
+    std::vector<std::uint32_t> kvSourceLayer{};
+    // `sparseAttentionPattern[b]` = block b is an `indexed_attention` layer
+    // (NoPE, attends to sinks + recent + indexer top-k). `indexerPattern[b]` =
+    // block b runs the coarse block selection and hands its pool on to the
+    // following reindexers (the other sparse layers re-run only the fine step).
+    std::vector<bool> sparseAttentionPattern{};
+    std::vector<bool> indexerPattern{};
+    std::uint32_t indexTopK        {0};  // fine-selected tokens per query (2048)
+    std::uint32_t indexPoolSize    {0};  // coarse pool in tokens (16384)
+    std::uint32_t indexBlockSize   {0};  // coarse block = key-mean group (16)
+    std::uint32_t indexLocalTokens {0};  // always-attended recent tokens incl. self (128)
+    std::uint32_t indexSinkTokens  {0};  // always-attended leading tokens (8)
+    std::uint32_t indexRouteHeads  {0};  // query heads of KV group 0 that score (12)
+    // `kv_cache_qat`: sparse-layer K/V, routing queries and block keys are
+    // rounded to NVFP4 (group 16) in the forward, as in training.
+    bool          sparseKvNvfp4Round {false};
+    // Leading dense SwiGLU layers in front of the MoE stack (`mlp_only_layers`
+    // = [0, n)), with their own intermediate width. 0 = all layers MoE.
+    std::uint32_t denseLeadLayers            {0};
+    std::uint32_t denseLeadFeedForwardLength {0};
+
     // Gemma 4 final-logit softcap. GGUF key
     // `<arch>.final_logit_softcapping`. When > 0 the sampler applies
     // `cap * tanh(logit / cap)` to the output logits before penalties,
@@ -346,6 +375,28 @@ struct LlmConfig {
             return headCountKvPerLayer[blockIdx];
         }
         return headCountKv;
+    }
+
+    /// Layer whose K/V cache block `blockIdx` reads (itself unless the
+    /// Bienenelfe-1.1 `kvSourceLayer` map points elsewhere).
+    [[nodiscard]] std::size_t kvSourceFor(std::size_t blockIdx) const noexcept {
+        return blockIdx < kvSourceLayer.size() ? kvSourceLayer[blockIdx] : blockIdx;
+    }
+
+    /// True iff block `blockIdx` projects and stores its own K/V.
+    [[nodiscard]] bool ownsKv(std::size_t blockIdx) const noexcept {
+        return kvSourceFor(blockIdx) == blockIdx;
+    }
+
+    /// True iff block `blockIdx` is a sparse (`indexed_attention`) layer.
+    [[nodiscard]] bool isSparseAttentionLayer(std::size_t blockIdx) const noexcept {
+        return blockIdx < sparseAttentionPattern.size() &&
+               sparseAttentionPattern[blockIdx];
+    }
+
+    /// True iff block `blockIdx` is a leading dense-FFN layer.
+    [[nodiscard]] bool isDenseLeadLayer(std::size_t blockIdx) const noexcept {
+        return blockIdx < denseLeadLayers;
     }
 
     /// True iff block `blockIdx` is a GatedDeltaNet linear-attention layer.
@@ -406,6 +457,9 @@ struct LlmConfig {
     [[nodiscard]] std::size_t kvBytesPerToken(std::size_t dtypeBytes = 2) const noexcept {
         std::size_t total = 0;
         for (std::size_t b = 0; b < blockCount; ++b) {
+            // Shared-KV consumers (Bienenelfe-1.1) still count: KvCache sizes a
+            // slot per layer today. Drop them here only together with the
+            // allocation (roadmap 5.40.6 capacity lever).
             const std::size_t nKv = headCountKvFor(b);
             const std::size_t hd  = headDim(b);
             // 2 = K + V. Per-block product cannot exceed a few KB even for

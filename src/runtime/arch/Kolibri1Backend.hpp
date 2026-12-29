@@ -137,6 +137,17 @@ private:
     void runKolibriMoe(std::size_t blockIdx, const float* din, std::size_t T,
                        BlockBuffers& buffers);
 
+    /// Attention of T query rows of one slot (post-norm Q in `qRows`) over the
+    /// layer's KV source: sliding / full as before, Bienenelfe-1.1 sparse layers
+    /// via the indexer (dense while every row still attends to all its keys).
+    void attendLayer(std::size_t L, const float* qRows, KvCache& cache, std::size_t T,
+                     float* out, BlockBuffers& buffers);
+
+    /// FFN sublayer into moeAccumBuf: Bienenelfe-1.1 dense lead (SwiGLU) or
+    /// the MoE (runKolibriMoe).
+    void runFfn(std::size_t blockIdx, const float* din, std::size_t T,
+                BlockBuffers& buffers);
+
     /// Always-on shared expert (ungated SwiGLU), added onto moeAccumBuf.
     void runKolibriSharedExpert(std::size_t blockIdx, const float* din,
                                 std::size_t T, BlockBuffers& buffers);

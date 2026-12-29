@@ -10,6 +10,7 @@
 #include "TestFramework.hpp"
 
 #include "compute/ComputeBuffer.hpp"
+#include "runtime/nvfp4/Kolibri1Config.hpp"
 #include "runtime/nvfp4/ModelFormatResolver.hpp"
 #include "runtime/nvfp4/NvFp4Model.hpp"
 
@@ -200,6 +201,95 @@ TEST(load_mini_checkpoint) {
               std::uint8_t{0xAB});
 
     fs::remove_all(dir);
+}
+
+// --- 5.40 Bienenelfe-1.1 (kolibri1_1) config parse ------------------------
+
+namespace {
+// Bienenelfe-1.1 layout (HF config.json, 2026-11-23), all values verbatim.
+std::string bienenelfe11Config(const std::string& override = "") {
+    std::string types;
+    for (int l = 0; l < 50; ++l) {
+        types += std::string(l ? "," : "")
+                 + ((l % 5 == 4) ? "\"indexed_attention\"" : "\"sliding_attention\"");
+    }
+    std::string src;
+    for (int l = 0; l < 50; ++l) {
+        int s = l;
+        if (l == 9 || l == 14 || l == 49) s = 4;
+        if (l == 34 || l == 39 || l == 44) s = 29;
+        src += std::string(l ? "," : "") + std::to_string(s);
+    }
+    return std::string(R"({"architectures":["Kolibri1_1ForCausalLM"],"model_type":"kolibri1_1",
+        "hidden_size":2560,"num_hidden_layers":50,"num_attention_heads":48,
+        "num_key_value_heads":4,"head_dim":128,"hidden_act":"silu",
+        "max_position_embeddings":262144,"rms_norm_eps":1e-06,"vocab_size":128000,
+        "rope_theta":10000.0,"num_experts":384,"num_experts_per_tok":6,
+        "moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        "mlp_only_layers":[0,1],"mlp_only_intermediate_size":3584,
+        "norm_topk_prob":false,"use_sliding_window":true,"sliding_window":513,
+        "index_layers":[4,14,19,29],"index_topk":2048,"index_pool_size":16384,
+        "index_compression":16,"index_num_local_tokens":128,"index_num_sink_tokens":8,
+        "index_num_heads":12,"kv_cache_qat":true,)")
+        + override + "\"layer_types\":[" + types + "],\"kv_source_layers\":[" + src + "]}";
+}
+
+bool parseThrows(const std::string& json) {
+    try {
+        (void)nv::parseKolibri1SafetensorsConfig(json);
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+} // namespace
+
+TEST(bienenelfe11_config_parses) {
+    const std::string json = bienenelfe11Config();
+    EXPECT_TRUE(nv::isKolibri1Config(json));
+    const auto c = nv::parseKolibri1SafetensorsConfig(json);
+    EXPECT_EQ(c.architecture, std::string("kolibri1"));
+    EXPECT_EQ(c.denseLeadLayers, 2U);
+    EXPECT_EQ(c.denseLeadFeedForwardLength, 3584U);
+    EXPECT_TRUE(c.isDenseLeadLayer(1) && !c.isDenseLeadLayer(2));
+    EXPECT_TRUE(c.isSparseAttentionLayer(4) && c.isSparseAttentionLayer(49));
+    EXPECT_TRUE(!c.isSparseAttentionLayer(3) && !c.slidingWindowPattern[4]);
+    EXPECT_TRUE(c.slidingWindowPattern[3]);
+    EXPECT_EQ(c.kvSourceFor(9), std::size_t{4});
+    EXPECT_EQ(c.kvSourceFor(44), std::size_t{29});
+    EXPECT_TRUE(c.ownsKv(19) && c.ownsKv(24) && !c.ownsKv(14));
+    EXPECT_TRUE(c.indexerPattern[14] && !c.indexerPattern[9] && !c.indexerPattern[24]);
+    EXPECT_EQ(c.indexTopK, 2048U);
+    EXPECT_EQ(c.indexPoolSize / c.indexBlockSize, 1024U);
+    EXPECT_EQ(c.indexRouteHeads, 12U);
+    EXPECT_TRUE(c.sparseKvNvfp4Round);
+    // KvCache still sizes a slot for the 6 consumers (5.40.6 lever).
+    EXPECT_EQ(c.kvBytesPerToken(2), std::size_t{50} * 2 * 4 * 128 * 2);
+}
+
+TEST(bienenelfe11_config_rejects_bad_layouts) {
+    EXPECT_TRUE(parseThrows(bienenelfe11Config(R"("mlp_only_layers":[1],)")));
+    EXPECT_TRUE(parseThrows(bienenelfe11Config(R"("kv_cache_qat":false,)")));
+    EXPECT_TRUE(parseThrows(bienenelfe11Config(R"("index_layers":[9],)")));
+    EXPECT_TRUE(parseThrows(bienenelfe11Config(R"("index_num_heads":8,)")));
+}
+
+TEST(kolibri1_config_has_no_sparse_extras) {
+    std::string types;
+    for (int l = 0; l < 50; ++l) {
+        types += std::string(l ? "," : "")
+                 + ((l % 5 == 4) ? "\"full_attention\"" : "\"sliding_attention\"");
+    }
+    const std::string json = R"({"architectures":["Kolibri1ForCausalLM"],"model_type":"kolibri1",
+        "hidden_size":2560,"num_hidden_layers":50,"num_attention_heads":48,
+        "num_key_value_heads":4,"head_dim":128,"num_experts":384,"num_experts_per_tok":6,
+        "moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        "sliding_window":513,"layer_types":[)" + types + "]}";
+    const auto c = nv::parseKolibri1SafetensorsConfig(json);
+    EXPECT_TRUE(c.sparseAttentionPattern.empty() && c.kvSourceLayer.empty());
+    EXPECT_EQ(c.denseLeadLayers, 0U);
+    EXPECT_TRUE(c.ownsKv(9) && !c.isSparseAttentionLayer(4));
+    EXPECT_EQ(c.kvBytesPerToken(2), std::size_t{50} * 2 * 4 * 128 * 2);
 }
 
 int main() {

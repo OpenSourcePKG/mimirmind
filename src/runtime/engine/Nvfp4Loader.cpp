@@ -561,6 +561,16 @@ void Nvfp4Loader::loadKolibri1Header(InferenceEngine&   e,
                                      std::string_view   tokenizerGguf) {
     // 1. Arch params from config.json.
     e._config = runtime::nvfp4::parseKolibri1SafetensorsConfig(configText);
+    // 5.40 Bienenelfe-1.1 (kolibri1_1) shares this path: Kolibri1Backend runs
+    // its dense lead, shared KV and sparse attention from the parsed config.
+    // The coarse block selection above index_pool_size is not implemented, so
+    // the context is capped there.
+    if (e._config.indexPoolSize > 0 && e._config.contextLength > e._config.indexPoolSize) {
+        MM_LOG_INFO("engine",
+                    "kolibri1_1: context capped {} -> {} (coarse block selection "
+                    "not implemented)", e._config.contextLength, e._config.indexPoolSize);
+        e._config.contextLength = e._config.indexPoolSize;
+    }
     applyGenerationConfigDefaults(e._config, dir);
     detectTemplateThinking(e._config, dir);
 
@@ -625,9 +635,15 @@ void Nvfp4Loader::loadKolibri1(InferenceEngine&                     e,
     core::safetensors::SafetensorsModel localSm;
     if (attachedSm == nullptr) localSm.open(dir);
     core::safetensors::SafetensorsModel& sm = attachedSm ? *attachedSm : localSm;
-    const core::modelopt::Kolibri1Arch karch{
+    core::modelopt::Kolibri1Arch karch{
         static_cast<int>(e._config.blockCount),
         static_cast<int>(e._config.expertCount)};
+    karch.denseLeadLayers = static_cast<int>(e._config.denseLeadLayers);
+    if (!e._config.kvSourceLayer.empty()) {
+        for (std::size_t l = 0; l < e._config.blockCount; ++l) {
+            karch.ownsKv.push_back(e._config.ownsKv(l));
+        }
+    }
     const std::vector<core::modelopt::MaterializationStep> steps =
         core::modelopt::planKolibri1Materialization(sm, karch);
 

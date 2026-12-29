@@ -168,6 +168,20 @@ void addBf16Matmul(std::vector<MaterializationStep>& steps,
     steps.push_back(std::move(step));
 }
 
+/// A 2-D matmul weight: BF16 in the checkpoint -> kept BF16 (addBf16Matmul),
+/// anything quantised (FP8 block-128 / NVFP4) -> addDirect as before.
+void addProjection(std::vector<MaterializationStep>& steps,
+                   const st::SafetensorsModel& model, const std::string& ggufName,
+                   const std::string& hfWeightName) {
+    const st::SafetensorsTensor& w = require(model, hfWeightName);
+    if (w.dtype == st::SafetensorsDtype::BF16 && w.shape.size() == 2
+        && sourceFor(model, hfWeightName, 0).kind == SourceKind::Bf16Passthrough) {
+        addBf16Matmul(steps, model, ggufName, hfWeightName);
+    } else {
+        addDirect(steps, model, ggufName, hfWeightName);
+    }
+}
+
 /// Append a StackExperts step (N per-expert HF sources -> one GGUF 3-D tensor
 /// [in, out, n_expert] in ne-order). All experts share one dtype/shape.
 void addStacked(std::vector<MaterializationStep>& steps,
@@ -221,24 +235,42 @@ planKolibri1Materialization(const st::SafetensorsModel& model,
         // norms and the per-head q/k RMSNorms (BF16 -> F32).
         addDirect(steps, model, blk + "attn_norm.weight",
                   hf + "input_layernorm.weight");
-        addDirect(steps, model, blk + "attn_q.weight",
-                  hf + "self_attn.q_proj.weight");
-        addDirect(steps, model, blk + "attn_k.weight",
-                  hf + "self_attn.k_proj.weight");
-        addDirect(steps, model, blk + "attn_v.weight",
-                  hf + "self_attn.v_proj.weight");
-        addDirect(steps, model, blk + "attn_output.weight",
-                  hf + "self_attn.o_proj.weight");
+        // Bienenelfe-1.1 keeps the attention projections BF16
+        // (`modules_to_not_convert`): those stay BF16 matmul weights, like the
+        // lm_head, instead of widening to F32. Shared-KV consumers project
+        // only Q; their checkpoint k/v/k_norm are unused and not loaded.
+        const bool ownsKv = arch.ownsKv.empty()
+                            || arch.ownsKv[static_cast<std::size_t>(L)];
+        addProjection(steps, model, blk + "attn_q.weight",
+                      hf + "self_attn.q_proj.weight");
+        if (ownsKv) {
+            addProjection(steps, model, blk + "attn_k.weight",
+                          hf + "self_attn.k_proj.weight");
+            addProjection(steps, model, blk + "attn_v.weight",
+                          hf + "self_attn.v_proj.weight");
+        }
+        addProjection(steps, model, blk + "attn_output.weight",
+                      hf + "self_attn.o_proj.weight");
         addDirect(steps, model, blk + "attn_q_norm.weight",
                   hf + "self_attn.q_norm.weight");
-        addDirect(steps, model, blk + "attn_k_norm.weight",
-                  hf + "self_attn.k_norm.weight");
+        if (ownsKv) {
+            addDirect(steps, model, blk + "attn_k_norm.weight",
+                      hf + "self_attn.k_norm.weight");
+        }
         addDirect(steps, model, blk + "post_attn_norm.weight",
                   hf + "post_attn_norm.weight");
         addDirect(steps, model, blk + "post_attention_norm.weight",
                   hf + "post_attention_layernorm.weight");
         addDirect(steps, model, blk + "post_ffn_norm.weight",
                   hf + "post_ffn_norm.weight");
+
+        // Bienenelfe-1.1 dense lead: a plain SwiGLU MLP replaces the MoE.
+        if (L < arch.denseLeadLayers) {
+            addProjection(steps, model, blk + "ffn_gate.weight", hf + "mlp.gate_proj.weight");
+            addProjection(steps, model, blk + "ffn_up.weight",   hf + "mlp.up_proj.weight");
+            addProjection(steps, model, blk + "ffn_down.weight", hf + "mlp.down_proj.weight");
+            continue;
+        }
 
         // Router: the gate logits projection (unquantised BF16 -> F32) and the
         // DeepSeek-V3-style per-expert selection bias (sigmoid gate, I-5).

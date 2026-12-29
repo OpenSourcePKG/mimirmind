@@ -486,6 +486,21 @@ public:
                         std::size_t slidingWindow = 0,
                         runtime::KvDtype kvDtype = runtime::KvDtype::F32) override;
 
+    void nvfp4RoundRowsAsync(float* x, std::size_t n) override;
+    void sparseIndexSelectAsync(const float* q, const void* k, runtime::KvDtype kvDtype,
+                                std::size_t T_q, std::size_t positionOffset,
+                                std::size_t nHeads, std::size_t nKvHeads,
+                                std::size_t headDim, std::size_t nRoute,
+                                std::size_t nSink, std::size_t nLocal, std::size_t topK,
+                                float* scores, std::size_t ldS,
+                                std::int32_t* idx) override;
+    void attentionSparseAsync(const float* q, const void* k, const void* v,
+                              runtime::KvDtype kvDtype, std::size_t T_q,
+                              std::size_t nHeads, std::size_t nKvHeads,
+                              std::size_t headDim, std::size_t positionOffset,
+                              float scale, const std::int32_t* idx, std::size_t nSink,
+                              std::size_t nLocal, std::size_t topK, float* out) override;
+
     void attentionEncoderAsync(const float* q, const float* k, const float* v,
                                std::size_t T, std::size_t nHeads,
                                std::size_t nKvHeads, std::size_t headDim,

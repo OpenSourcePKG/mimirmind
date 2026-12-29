@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <string>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -139,14 +140,12 @@ void Kolibri1Backend::runBlock(std::size_t   blockIdx,
     // patterns can be rebuilt exactly. No-op unless a stage tap asks.
     tapStage(_gmm, _ops, "Qcur", L, qBuf, T, qDim);
     if (cache.dtype() == KvDtype::F32) {   // only an F32 cache holds plain floats
-        tapStage(_gmm, _ops, "Kcur", L, static_cast<const float*>(cache.baseK(L)), totalLen, kvDim);
-        tapStage(_gmm, _ops, "Vcur", L, static_cast<const float*>(cache.baseV(L)), totalLen, kvDim);
+        const std::size_t src = _config.kvSourceFor(L);
+        tapStage(_gmm, _ops, "Kcur", L, static_cast<const float*>(cache.baseK(src)), totalLen, kvDim);
+        tapStage(_gmm, _ops, "Vcur", L, static_cast<const float*>(cache.baseV(src)), totalLen, kvDim);
     }
 
-    _ops.attentionAsync(qBuf, cache.baseK(L), cache.baseV(L),
-                        /*T_q=*/T, /*T_k=*/totalLen, nHeads, nKvHeads, headDim,
-                        /*positionOffset=*/curLen, scale, attnOut,
-                        window, cache.dtype());
+    attendLayer(L, qBuf, cache, T, attnOut, buffers);
 
     // 7.3 Hugin: per-head attention context before the O-projection, editable
     // (head ablation / scaling previews), plus the exact score scale + window.
@@ -167,7 +166,7 @@ void Kolibri1Backend::runBlock(std::size_t   blockIdx,
     // d = RMS(x) * w_post_attention  (pre-MLP norm)
     _ops.rmsNormAsync(x, T, d_model,
                       static_cast<const float*>(preFfn.usmPtr), eps, normBuf);
-    runKolibriMoe(L, normBuf, T, buffers);
+    runFfn(L, normBuf, T, buffers);
     float* const moeAccum = buffers.moeAccumBuf.as<float>();
     // f = RMS(moe) * w_post_ffn  (post-MLP norm), then residual add.
     _ops.rmsNormAsync(moeAccum, T, d_model,
@@ -196,6 +195,16 @@ void Kolibri1Backend::writeSlotQkv(std::size_t L, KvCache& cache, float* xRows, 
     const bool        staged   = dtype == KvDtype::FP16;
     if (!slabKvDtypeSupported(dtype)) {
         throw std::runtime_error("Kolibri1Backend: KV cache dtype must be F32 or FP16");
+    }
+
+    // Bienenelfe-1.1 shared-KV consumer: projects only Q. Per-head Q RMSNorm
+    // (rows of head_dim); no RoPE (sparse layers are NoPE), no cache write.
+    if (!_config.ownsKv(L)) {
+        const auto& qNormOnly = requireBlk(_weights, L, "attn_q_norm.weight");
+        _ops.rmsNormAsync(qRows, T * nHeads, headDim,
+                          static_cast<const float*>(qNormOnly.usmPtr), eps, qRows);
+        (void)xRows; (void)stageRow; (void)buffers; (void)d_model;
+        return;
     }
 
     const auto& kW    = requireBlk(_weights, L, "attn_k.weight");
@@ -240,6 +249,14 @@ void Kolibri1Backend::writeSlotQkv(std::size_t L, KvCache& cache, float* xRows, 
         _ops.ropeInPlaceAsync(kNormBase, T, nKvHeads, headDim, curLen, ropeBase,
                               /*writeOffsetStride=*/staged ? 0 : kvDim, KvDtype::F32);
     }
+    // Bienenelfe-1.1 `kv_cache_qat`: sparse-layer K (post-norm) and V are
+    // NVFP4-rounded before they reach the cache, as in training. kRows/vRows
+    // are the cache rows at curLen (F32) or the staging rows (FP16).
+    if (_config.sparseKvNvfp4Round && _config.isSparseAttentionLayer(L)) {
+        compute::UnorderedScope u{_ops};
+        _ops.nvfp4RoundRowsAsync(kRows, T * kvDim);
+        _ops.nvfp4RoundRowsAsync(vRows, T * kvDim);
+    }
     if (staged) {
         _ops.kvCommitFp16Async(kRows, const_cast<void*>(cache.baseK(L)), T, kvDim, curLen);
         _ops.kvCommitFp16Async(vRows, const_cast<void*>(cache.baseV(L)), T, kvDim, curLen);
@@ -263,11 +280,8 @@ void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
     const std::size_t d_model  = _config.embeddingLength;
     const std::size_t headDim  = _config.headDim(L);
     const std::size_t nHeads   = _config.headCount;
-    const std::size_t nKvHeads = _config.headCountKvFor(L);
     const std::size_t qDim     = nHeads * headDim;
     const float       eps      = _config.rmsNormEps;
-    const bool        isSliding = (L < _config.slidingWindowPattern.size())
-                                  && static_cast<bool>(_config.slidingWindowPattern[L]);
 
     if (caches.size() != nSeq) {
         throw std::runtime_error("Kolibri1Backend::runBlockBatched: caches.size() != nSeq");
@@ -302,22 +316,15 @@ void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
     // Byte-identical to the single-session runBlock attention (T=1) per slot,
     // just looped over the nSeq independent caches (the matmuls above already
     // amortised the weight read at M=nSeq).
-    const float       scale    = _config.attentionScaleFor(headDim);
-    const std::size_t window   = isSliding ? _config.slidingWindow : 0;
     for (std::size_t i = 0; i < nSeq; ++i) {
         KvCache&          cache    = *caches[i];
-        const std::size_t curLen   = cache.length();
-        const std::size_t totalLen = curLen + 1;
         float* const      xRow     = normBuf + i * d_model;
         float* const      qRow     = qBuf    + i * qDim;
         float* const      aRow     = attnOut + i * qDim;
         // K/V proj + QK-norm + RoPE into the slot (F32 in place, FP16 staged
         // through scratch row i), same math as the single-session runBlock.
         writeSlotQkv(L, cache, xRow, qRow, 1, /*stageRow=*/i, buffers);
-        _ops.attentionAsync(qRow, cache.baseK(L), cache.baseV(L),
-                            /*T_q=*/1, /*T_k=*/totalLen, nHeads, nKvHeads, headDim,
-                            /*positionOffset=*/curLen, scale, aRow,
-                            window, cache.dtype());
+        attendLayer(L, qRow, cache, 1, aRow, buffers);
     }
 
     // --- batched O proj + post-attn norm + residual ---------------------
@@ -330,7 +337,7 @@ void Kolibri1Backend::runBlockBatched(std::size_t               blockIdx,
     // --- MoE FFN sublayer (batched T=nSeq; FP4-TC fused-K when NVFP4) ----
     _ops.rmsNormAsync(x, nSeq, d_model,
                       static_cast<const float*>(preFfn.usmPtr), eps, normBuf);
-    runKolibriMoe(L, normBuf, nSeq, buffers);
+    runFfn(L, normBuf, nSeq, buffers);
     float* const moeAccum = buffers.moeAccumBuf.as<float>();
     _ops.rmsNormAsync(moeAccum, nSeq, d_model,
                       static_cast<const float*>(postFfn.usmPtr), eps, moeAccum);
@@ -352,11 +359,8 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
     const std::size_t d_model  = _config.embeddingLength;
     const std::size_t headDim  = _config.headDim(L);
     const std::size_t nHeads   = _config.headCount;
-    const std::size_t nKvHeads = _config.headCountKvFor(L);
     const std::size_t qDim     = nHeads * headDim;
     const float       eps      = _config.rmsNormEps;
-    const bool        isSliding = (L < _config.slidingWindowPattern.size())
-                                  && static_cast<bool>(_config.slidingWindowPattern[L]);
 
     if (caches.size() != seqT.size() || caches.empty()) {
         throw std::runtime_error(
@@ -392,8 +396,6 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
     applyLowRank(L, "attn_q.weight", normBuf, R, qBuf, scratch);
 
     // --- per slot: K/V proj into its cache, QK-norm, RoPE, attention -----
-    const float       scale    = _config.attentionScaleFor(headDim);
-    const std::size_t window   = isSliding ? _config.slidingWindow : 0;
     std::size_t off = 0;
     for (std::size_t s = 0; s < caches.size(); ++s) {
         KvCache&          cache    = *caches[s];
@@ -410,10 +412,7 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
         // K/V proj + QK-norm + RoPE (F32 in place, FP16 staged through the
         // scratch rows of this slot's chunk).
         writeSlotQkv(L, cache, xRows, qRows, T, /*stageRow=*/off, buffers);
-        _ops.attentionAsync(qRows, cache.baseK(L), cache.baseV(L),
-                            /*T_q=*/T, /*T_k=*/totalLen, nHeads, nKvHeads, headDim,
-                            /*positionOffset=*/curLen, scale, aRows,
-                            window, cache.dtype());
+        attendLayer(L, qRows, cache, T, aRows, buffers);
         off += T;
     }
 
@@ -427,11 +426,95 @@ void Kolibri1Backend::runBlockRagged(std::size_t                  blockIdx,
     // --- MoE FFN over all R rows (grouped FP4-TC path once R >= its min T)
     _ops.rmsNormAsync(x, R, d_model,
                       static_cast<const float*>(preFfn.usmPtr), eps, normBuf);
-    runKolibriMoe(L, normBuf, R, buffers);
+    runFfn(L, normBuf, R, buffers);
     float* const moeAccum = buffers.moeAccumBuf.as<float>();
     _ops.rmsNormAsync(moeAccum, R, d_model,
                       static_cast<const float*>(postFfn.usmPtr), eps, moeAccum);
     _ops.addResidualAsync(x, moeAccum, R * d_model);
+}
+
+void Kolibri1Backend::attendLayer(std::size_t L, const float* qRows, KvCache& cache,
+                                  std::size_t T, float* out, BlockBuffers& buffers) {
+    const std::size_t headDim  = _config.headDim(L);
+    const std::size_t nHeads   = _config.headCount;
+    const std::size_t nKvHeads = _config.headCountKvFor(L);
+    const std::size_t curLen   = cache.length();
+    const std::size_t totalLen = curLen + T;
+    const float       scale    = _config.attentionScaleFor(headDim);
+    const bool isSliding = (L < _config.slidingWindowPattern.size())
+                           && static_cast<bool>(_config.slidingWindowPattern[L]);
+    // Shared-KV consumers read their source layer's cache, which that layer
+    // (earlier in this forward) has already extended to totalLen.
+    const std::size_t src = _config.kvSourceFor(L);
+
+    if (!_config.isSparseAttentionLayer(L)) {
+        _ops.attentionAsync(qRows, cache.baseK(src), cache.baseV(src),
+                            /*T_q=*/T, /*T_k=*/totalLen, nHeads, nKvHeads, headDim,
+                            /*positionOffset=*/curLen, scale, out,
+                            isSliding ? _config.slidingWindow : 0, cache.dtype());
+        return;
+    }
+
+    // Bienenelfe-1.1 sparse layer. While every row attends to all its keys
+    // (totalLen <= sinks + top-k + recent) it is exactly dense causal NoPE
+    // attention, so the regular fast path runs.
+    const std::size_t nSink  = _config.indexSinkTokens;
+    const std::size_t nLocal = _config.indexLocalTokens;
+    const std::size_t topK   = _config.indexTopK;
+    if (totalLen <= nSink + topK + nLocal) {
+        _ops.attentionAsync(qRows, cache.baseK(src), cache.baseV(src),
+                            T, totalLen, nHeads, nKvHeads, headDim, curLen, scale, out,
+                            /*slidingWindow=*/0, cache.dtype());
+        return;
+    }
+    // Above the pool the reference adds a coarse 16-token block selection;
+    // not implemented yet (roadmap 5.40.5 long-context follow-up).
+    if (totalLen > _config.indexPoolSize) {
+        throw std::runtime_error(
+            "Kolibri1Backend: Bienenelfe-1.1 contexts above " +
+            std::to_string(_config.indexPoolSize) +
+            " tokens need the coarse block selection (not implemented)");
+    }
+    if (buffers.sparseScores.get() == nullptr || buffers.sparseIdx.get() == nullptr
+        || T > buffers.maxT || totalLen > buffers.maxSeq) {
+        throw std::runtime_error("Kolibri1Backend: sparse-attention scratch missing or too small");
+    }
+    // Indexers and reindexers run the same fine selection while the pool holds
+    // the whole context (<= index_pool_size keys), each with its own queries.
+    auto* const idx = buffers.sparseIdx.as<std::int32_t>();
+    _ops.sparseIndexSelectAsync(qRows, cache.baseK(src), cache.dtype(), T, curLen,
+                                nHeads, nKvHeads, headDim, _config.indexRouteHeads,
+                                nSink, nLocal, topK, buffers.sparseScores.as<float>(),
+                                /*ldS=*/buffers.maxSeq, idx);
+    _ops.attentionSparseAsync(qRows, cache.baseK(src), cache.baseV(src), cache.dtype(), T,
+                              nHeads, nKvHeads, headDim, curLen, scale, idx, nSink, nLocal,
+                              topK, out);
+}
+
+void Kolibri1Backend::runFfn(std::size_t blockIdx, const float* din, std::size_t T,
+                             BlockBuffers& buffers) {
+    if (!_config.isDenseLeadLayer(blockIdx)) {
+        runKolibriMoe(blockIdx, din, T, buffers);
+        return;
+    }
+    // Bienenelfe-1.1 dense lead: SwiGLU MLP, result into moeAccumBuf like the
+    // MoE path so the caller's post-FFN norm + residual stay unchanged.
+    const std::size_t d_model = _config.embeddingLength;
+    const std::size_t nFf     = _config.denseLeadFeedForwardLength;
+    const auto& gW = requireBlk(_weights, blockIdx, "ffn_gate.weight");
+    const auto& uW = requireBlk(_weights, blockIdx, "ffn_up.weight");
+    const auto& dW = requireBlk(_weights, blockIdx, "ffn_down.weight");
+    float* const gateOut  = buffers.gateOut.as<float>();
+    float* const upOut    = buffers.upOut.as<float>();
+    float* const moeAccum = buffers.moeAccumBuf.as<float>();
+    float* const scratch  = buffers.matmulScratch.as<float>();
+    {
+        compute::UnorderedScope u{_ops};
+        _gmm.matmulAsync(gW.type, gW.usmPtr, nFf, d_model, din, T, gateOut, scratch);
+        _gmm.matmulAsync(uW.type, uW.usmPtr, nFf, d_model, din, T, upOut, scratch);
+    }
+    _ops.siluMulAsync(gateOut, upOut, T * nFf);
+    _gmm.matmulAsync(dW.type, dW.usmPtr, d_model, nFf, gateOut, T, moeAccum, scratch);
 }
 
 void Kolibri1Backend::runKolibriMoe(std::size_t blockIdx, const float* din,

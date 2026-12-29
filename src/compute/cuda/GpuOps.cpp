@@ -201,6 +201,14 @@ struct GpuOps::Impl {
 
     core::cuda::CudaModule _attentionModule;
     core::cuda::CudaKernel _attentionKernel;
+    // 5.40.5 Bienenelfe-1.1 sparse attention (one module, six entry points).
+    core::cuda::CudaModule _sparseAttnModule;
+    core::cuda::CudaKernel _nvfp4RoundRowsKernel;
+    core::cuda::CudaKernel _sparseScoreF32Kernel;
+    core::cuda::CudaKernel _sparseScoreFp16Kernel;
+    core::cuda::CudaKernel _sparseTopKKernel;
+    core::cuda::CudaKernel _attnSparseF32Kernel;
+    core::cuda::CudaKernel _attnSparseFp16Kernel;
     core::cuda::CudaModule _attentionEncoderModule;
     core::cuda::CudaKernel _attentionEncoderKernel;
     core::cuda::CudaModule _attentionEncoderWindowedModule;
@@ -515,6 +523,13 @@ struct GpuOps::Impl {
 
           _attentionModule         {loadCudaModule(ctx, "attention")},
           _attentionKernel         {_attentionModule.getFunction("attention")},
+          _sparseAttnModule        {loadCudaModule(ctx, "sparse_attention")},
+          _nvfp4RoundRowsKernel    {_sparseAttnModule.getFunction("nvfp4_round_rows")},
+          _sparseScoreF32Kernel    {_sparseAttnModule.getFunction("sparse_index_score_f32")},
+          _sparseScoreFp16Kernel   {_sparseAttnModule.getFunction("sparse_index_score_fp16")},
+          _sparseTopKKernel        {_sparseAttnModule.getFunction("sparse_index_topk")},
+          _attnSparseF32Kernel     {_sparseAttnModule.getFunction("attention_sparse_f32")},
+          _attnSparseFp16Kernel    {_sparseAttnModule.getFunction("attention_sparse_fp16")},
           _attentionEncoderModule  {loadCudaModule(ctx, "attention_encoder")},
           _attentionEncoderKernel  {_attentionEncoderModule.getFunction("attention_encoder")},
           _attentionEncoderWindowedModule {loadCudaModule(ctx, "attention_encoder_windowed")},
@@ -3625,6 +3640,122 @@ void GpuOps::attentionAsync(const float* q, const void* k, const void* v,
                             positionOffset, scale, out, slidingWindow,
                             kvDtype);
     }
+}
+
+// ---- 5.40.5 Bienenelfe-1.1 sparse attention ---------------------------------
+// Limits baked into kernels/cuda/llm/sparse_attention.cu.
+namespace {
+constexpr std::size_t kSparseMaxKeys  = 4096;
+constexpr std::size_t kSparseMaxRoute = 16;
+constexpr std::size_t kSparseMaxDim   = 256;
+
+void checkSparseKv(runtime::KvDtype kvDtype, const char* what) {
+    if (kvDtype != runtime::KvDtype::F32 && kvDtype != runtime::KvDtype::FP16) {
+        throw std::runtime_error(std::string("compute::cuda::GpuOps::") + what +
+                                 ": KV cache must be F32 or FP16");
+    }
+}
+} // namespace
+
+void GpuOps::nvfp4RoundRowsAsync(float* x, std::size_t n) {
+    if (n == 0) {
+        return;
+    }
+    if (n % 16 != 0) {
+        throw std::runtime_error("compute::cuda::GpuOps::nvfp4RoundRowsAsync: n % 16 != 0");
+    }
+    const std::size_t groups = n / 16;
+    auto& k = _pimpl->_nvfp4RoundRowsKernel;
+    k.setPtr  (0, x);
+    k.setValue(1, toInt32(groups, "nvfp4Round groups"));
+    k.launch(_ctx.stream(), groupsForN(groups, kElementwiseLocalSize), 1, 1,
+             kElementwiseLocalSize, 1, 1);
+}
+
+void GpuOps::sparseIndexSelectAsync(const float* q, const void* kBase,
+                                    runtime::KvDtype kvDtype, std::size_t T_q,
+                                    std::size_t positionOffset, std::size_t nHeads,
+                                    std::size_t nKvHeads, std::size_t headDim,
+                                    std::size_t nRoute, std::size_t nSink,
+                                    std::size_t nLocal, std::size_t topK, float* scores,
+                                    std::size_t ldS, std::int32_t* idx) {
+    if (T_q == 0 || positionOffset + T_q <= nSink + topK + nLocal) {
+        return;   // every row is dense
+    }
+    checkSparseKv(kvDtype, "sparseIndexSelectAsync");
+    if (nRoute == 0 || nRoute > kSparseMaxRoute || headDim > kSparseMaxDim ||
+        headDim % 16 != 0 || nKvHeads == 0 || nRoute * nKvHeads != nHeads) {
+        throw std::runtime_error(
+            "compute::cuda::GpuOps::sparseIndexSelectAsync: unsupported head layout");
+    }
+    if (ldS < positionOffset + T_q) {
+        throw std::runtime_error(
+            "compute::cuda::GpuOps::sparseIndexSelectAsync: score scratch too narrow");
+    }
+    // Candidate columns per row <= positionOffset + T_q; one warp per
+    // candidate, 8 warps per block, spread over at most 64 blocks per row.
+    const std::size_t maxCand = positionOffset + T_q;
+    const auto chunks = static_cast<std::uint32_t>(
+        std::min<std::size_t>(64, (maxCand + 255) / 256 + 1));
+    auto& ks = (kvDtype == runtime::KvDtype::FP16) ? _pimpl->_sparseScoreFp16Kernel
+                                                   : _pimpl->_sparseScoreF32Kernel;
+    ks.setPtr  (0, q);
+    ks.setPtr  (1, kBase);
+    ks.setPtr  (2, scores);
+    ks.setValue(3, toInt32(ldS, "sparse ldS"));
+    ks.setValue(4, toInt32(positionOffset, "sparse posOffset"));
+    ks.setValue(5, toInt32(nHeads, "sparse nHeads"));
+    ks.setValue(6, toInt32(nKvHeads, "sparse nKvHeads"));
+    ks.setValue(7, toInt32(headDim, "sparse headDim"));
+    ks.setValue(8, toInt32(nRoute, "sparse nRoute"));
+    ks.setValue(9, toInt32(nSink, "sparse nSink"));
+    ks.setValue(10, toInt32(nLocal, "sparse nLocal"));
+    ks.setValue(11, toInt32(topK, "sparse topK"));
+    ks.launch(_ctx.stream(), static_cast<std::uint32_t>(T_q), chunks, 1, 256, 1, 1);
+
+    auto& kt = _pimpl->_sparseTopKKernel;
+    kt.setPtr  (0, scores);
+    kt.setValue(1, toInt32(ldS, "sparse ldS"));
+    kt.setPtr  (2, idx);
+    kt.setValue(3, toInt32(positionOffset, "sparse posOffset"));
+    kt.setValue(4, toInt32(nSink, "sparse nSink"));
+    kt.setValue(5, toInt32(nLocal, "sparse nLocal"));
+    kt.setValue(6, toInt32(topK, "sparse topK"));
+    kt.launch(_ctx.stream(), static_cast<std::uint32_t>(T_q), 1, 1, 1024, 1, 1);
+}
+
+void GpuOps::attentionSparseAsync(const float* q, const void* k, const void* v,
+                                  runtime::KvDtype kvDtype, std::size_t T_q,
+                                  std::size_t nHeads, std::size_t nKvHeads,
+                                  std::size_t headDim, std::size_t positionOffset,
+                                  float scale, const std::int32_t* idx, std::size_t nSink,
+                                  std::size_t nLocal, std::size_t topK, float* out) {
+    if (T_q == 0 || nHeads == 0) {
+        return;
+    }
+    checkSparseKv(kvDtype, "attentionSparseAsync");
+    if (nSink + topK + nLocal > kSparseMaxKeys || headDim > kSparseMaxDim ||
+        nKvHeads == 0 || nHeads % nKvHeads != 0) {
+        throw std::runtime_error(
+            "compute::cuda::GpuOps::attentionSparseAsync: unsupported layout");
+    }
+    auto& ka = (kvDtype == runtime::KvDtype::FP16) ? _pimpl->_attnSparseFp16Kernel
+                                                   : _pimpl->_attnSparseF32Kernel;
+    ka.setPtr  (0, q);
+    ka.setPtr  (1, k);
+    ka.setPtr  (2, v);
+    ka.setPtr  (3, out);
+    ka.setPtr  (4, idx);
+    ka.setValue(5, toInt32(nHeads, "sparse nHeads"));
+    ka.setValue(6, toInt32(nKvHeads, "sparse nKvHeads"));
+    ka.setValue(7, toInt32(headDim, "sparse headDim"));
+    ka.setValue(8, toInt32(positionOffset, "sparse posOffset"));
+    ka.setValue(9, scale);
+    ka.setValue(10, toInt32(nSink, "sparse nSink"));
+    ka.setValue(11, toInt32(nLocal, "sparse nLocal"));
+    ka.setValue(12, toInt32(topK, "sparse topK"));
+    ka.launch(_ctx.stream(), static_cast<std::uint32_t>(nHeads),
+              static_cast<std::uint32_t>(T_q), 1, 128, 1, 1);
 }
 
 void GpuOps::attentionPlainAsync(const float* q, const void* k, const void* v,

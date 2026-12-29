@@ -939,6 +939,7 @@ if(MIMIRMIND_ENABLE_CUDA)
         kernels/cuda/common/rune_steer.cu
         kernels/cuda/common/add_rmsnorm.cu
         kernels/cuda/llm/attention.cu
+        kernels/cuda/llm/sparse_attention.cu
         kernels/cuda/llm/attention_encoder.cu
         kernels/cuda/llm/attention_encoder_windowed.cu
         kernels/cuda/llm/attention_encoder_batched.cu

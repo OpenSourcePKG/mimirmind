@@ -1113,6 +1113,46 @@ public:
                                 std::size_t      slidingWindow = 0,
                                 runtime::KvDtype kvDtype       = runtime::KvDtype::F32) = 0;
 
+    // ---- Bienenelfe-1.1 sparse attention (roadmap 5.40.5) ---------------
+    // See kernels/cuda/llm/sparse_attention.cu for the math. Default-throw:
+    // only the CUDA backend implements them.
+
+    /// x <- NVFP4 round-trip in place, groups of 16 contiguous values
+    /// (scale e4m3(max(amax/6, 2^-9)), E2M1 values). n % 16 == 0.
+    virtual void nvfp4RoundRowsAsync(float* /*x*/, std::size_t /*n*/) {
+        throw std::runtime_error("nvfp4RoundRowsAsync: not supported on this backend");
+    }
+
+    /// For every sparse query row (absolute position p = positionOffset + row
+    /// with p + 1 > nSink + topK + nLocal) write the topK selected key
+    /// positions to idx[row * topK ...]. q: [T_q, nHeads*headDim] post-QK-norm;
+    /// k: K cache base of the KV-source layer; scores: [T_q, ldS] scratch with
+    /// ldS >= positionOffset + T_q. Dense rows leave idx untouched.
+    virtual void sparseIndexSelectAsync(const float* /*q*/, const void* /*k*/,
+                                        runtime::KvDtype /*kvDtype*/, std::size_t /*T_q*/,
+                                        std::size_t /*positionOffset*/,
+                                        std::size_t /*nHeads*/, std::size_t /*nKvHeads*/,
+                                        std::size_t /*headDim*/, std::size_t /*nRoute*/,
+                                        std::size_t /*nSink*/, std::size_t /*nLocal*/,
+                                        std::size_t /*topK*/, float* /*scores*/,
+                                        std::size_t /*ldS*/, std::int32_t* /*idx*/) {
+        throw std::runtime_error("sparseIndexSelectAsync: not supported on this backend");
+    }
+
+    /// Softmax attention of each query row over its sinks + selected + recent
+    /// keys (dense rows: all keys [0, p]). Same q/k/v/out layout as
+    /// attentionAsync; idx from sparseIndexSelectAsync.
+    virtual void attentionSparseAsync(const float* /*q*/, const void* /*k*/,
+                                      const void* /*v*/, runtime::KvDtype /*kvDtype*/,
+                                      std::size_t /*T_q*/, std::size_t /*nHeads*/,
+                                      std::size_t /*nKvHeads*/, std::size_t /*headDim*/,
+                                      std::size_t /*positionOffset*/, float /*scale*/,
+                                      const std::int32_t* /*idx*/, std::size_t /*nSink*/,
+                                      std::size_t /*nLocal*/, std::size_t /*topK*/,
+                                      float* /*out*/) {
+        throw std::runtime_error("attentionSparseAsync: not supported on this backend");
+    }
+
     // Non-causal (bidirectional) self-attention for the BERT/RoBERTa/XLM-R
     // encoder (EncoderRunner / cross-encoder reranker): every query attends to
     // all keys [0, T]; no KV cache, no causal mask, no SWA. Default-throws so

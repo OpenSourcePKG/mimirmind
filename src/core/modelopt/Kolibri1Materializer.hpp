@@ -20,6 +20,13 @@ namespace mimirmind::core::modelopt {
 struct Kolibri1Arch {
     int numLayers  = 0;  ///< num_hidden_layers (50)
     int numExperts = 0;  ///< num_experts routed (384); shared expert is separate
+    /// Bienenelfe-1.1 (5.40): leading dense SwiGLU layers (`mlp_only_layers`);
+    /// they carry `mlp.{gate,up,down}_proj` instead of router + experts.
+    int denseLeadLayers = 0;
+    /// Bienenelfe-1.1 (5.40): per layer, false = reads another layer's K/V
+    /// (shared-KV consumer). Its checkpoint k/v/k_norm are unused and skipped.
+    /// Empty = every layer owns its K/V.
+    std::vector<bool> ownsKv{};
 };
 
 /**
