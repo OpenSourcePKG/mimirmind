@@ -736,7 +736,7 @@ void ChatCompletionHandler::handle(const httplib::Request& req,
 
     ChatRequest cr;
     try {
-        cr = parseChatRequest(body);
+        cr = parseChatRequest(body, req.body);
     } catch (const ChatRequestError& e) {
         // Malformed field value -> 400 with the offending field in `param`.
         MM_LOG_WARN("server", "chat.completions 400: {} (param={})",

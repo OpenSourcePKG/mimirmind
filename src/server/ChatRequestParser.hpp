@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -141,6 +142,12 @@ struct ChatRequest {
 
 /// Parse an OpenAI chat-completions request body. Throws std::runtime_error
 /// on malformed input; the caller maps that to a 400 response.
-[[nodiscard]] ChatRequest parseChatRequest(const nlohmann::json& body);
+///
+/// `rawBody` is the unparsed request text. nlohmann::json sorts object keys,
+/// so a tool definition dumped from `body` loses the client's key order. When
+/// `rawBody` is given, each ToolSpec::toolJson keeps the request order, which
+/// is what HF/vLLM chat templates render (`tojson` of the request object).
+[[nodiscard]] ChatRequest parseChatRequest(const nlohmann::json& body,
+                                           std::string_view       rawBody = {});
 
 } // namespace mimirmind::server

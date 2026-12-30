@@ -122,7 +122,7 @@ void parseToolChoice(const json& body, ChatRequest& req) {
 
 } // namespace
 
-ChatRequest parseChatRequest(const json& body) {
+ChatRequest parseChatRequest(const json& body, std::string_view rawBody) {
     ChatRequest req;
 
     if (!body.is_object()) {
@@ -239,7 +239,20 @@ ChatRequest parseChatRequest(const json& body) {
 
     // M-FunctionCalling: function tool definitions + tool_choice.
     if (body.contains("tools") && body["tools"].is_array()) {
-        for (const auto& t : body["tools"]) {
+        // Same array in request key order (see parseChatRequest's doc); only
+        // used when it lines up index for index with the sorted parse.
+        nlohmann::ordered_json orderedTools;
+        if (!rawBody.empty()) {
+            auto o = nlohmann::ordered_json::parse(rawBody, nullptr,
+                                                   /*allow_exceptions=*/false);
+            if (o.is_object() && o.contains("tools") && o["tools"].is_array() &&
+                o["tools"].size() == body["tools"].size()) {
+                orderedTools = std::move(o["tools"]);
+            }
+        }
+        const auto& toolArr = body["tools"];
+        for (std::size_t ti = 0; ti < toolArr.size(); ++ti) {
+            const auto& t = toolArr[ti];
             if (!t.is_object()) {
                 continue;
             }
@@ -257,7 +270,9 @@ ChatRequest parseChatRequest(const json& body) {
             }
             model::ToolSpec spec;
             spec.name     = fn["name"].get<std::string>();
-            spec.toolJson = t.dump();   // spliced verbatim into <tools>
+            // Spliced verbatim into <tools>: keep the client's key order.
+            spec.toolJson = orderedTools.is_array() ? orderedTools[ti].dump()
+                                                    : t.dump();
             req.tools.push_back(std::move(spec));
         }
     }

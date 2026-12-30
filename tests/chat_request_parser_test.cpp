@@ -386,6 +386,37 @@ TEST(reasoningEffort_doesNotOverrideExplicitEnableThinking) {
     EXPECT_TRUE(!r.enableThinking.value());
 }
 
+// The chat template renders each tool with `tojson`; HF/vLLM keep the
+// request's key order, nlohmann::json sorts it. With the raw body the
+// ToolSpec keeps the client order ("type" before "function", "name" first).
+TEST(tools_rawBody_keepsRequestKeyOrder) {
+    const std::string raw =
+        R"({"model":"m","messages":[{"role":"user","content":"hi"}],)"
+        R"("tools":[{"type":"function","function":{"name":"get_weather",)"
+        R"("description":"Current weather","parameters":{"type":"object",)"
+        R"("properties":{"city":{"type":"string"}},"required":["city"]}}}]})";
+    const json b = json::parse(raw);
+
+    const ChatRequest ordered = parseChatRequest(b, raw);
+    EXPECT_EQ(ordered.tools.size(), std::size_t{1});
+    EXPECT_TRUE(ordered.tools.at(0).toolJson.starts_with(
+        R"({"type":"function","function":{"name":"get_weather","description")"));
+
+    // Without the raw body the old sorted dump is kept (no behaviour change).
+    const ChatRequest sorted = parseChatRequest(b);
+    EXPECT_TRUE(sorted.tools.at(0).toolJson.starts_with(R"({"function":{"description")"));
+}
+
+TEST(tools_rawBody_mismatchFallsBackToSortedDump) {
+    json b = baseBody();
+    b["tools"] = json::array({
+        json{{"type", "function"}, {"function", {{"name", "a"}}}}});
+    // A raw body that does not line up (no tools) must not break parsing.
+    const ChatRequest r = parseChatRequest(b, R"({"messages":[]})");
+    EXPECT_EQ(r.tools.size(), std::size_t{1});
+    EXPECT_TRUE(r.tools.at(0).name == "a");
+}
+
 int main() {
     return mm::test::run();
 }
